@@ -8,7 +8,24 @@ Interpreter and JIT compiler for [Ascent](https://github.com/s-arash/ascent) Dat
 
 ## Architecture
 
-<!-- Project-specific architecture notes -->
+- Single-crate layout. Modules: `syntax/` (parse + desugar, `derive-syn-parse` + `syn`), `ir.rs` + `ir/` (lowered IR), `eval/` (semi-naive engine + expression evaluator), `main.rs` (REPL/CLI).
+- Negation lowers directly to a `not` `Aggregation` in IR (`src/ir.rs` around `BodyItemNode::Negation`) — not via `::ascent::aggregators::not`.
+- Stratification: simple 2-stratum (base rules → aggregation rules) handles common cases; full SCC-based stratification is needed for the general case. Aggregation gating must check both `Clause` and `Aggregation` body items.
+- `syn::parse_str::<AscentProgram>(input)` works outside proc-macro context — that is how the interpreter front-ends the macro grammar.
+- `#[peek_with(...)]` from `derive-syn-parse` requires standalone `fn`s, not closures.
+- `PackedType::Interned(table)` (see `src/eval/specialized.rs`) hashes through an `InternTable` at pack time. String is just `Interned(string_table())` — there is no separate zero-cost `String` variant.
+
+## Publishing
+
+- Only the `ascent-interpreter` crate is published. The `ascent` namespace is not ours; do not try to publish `ascent-syntax`/`ascent-ir`/`ascent-eval` as separate crates. The binary is named `interpreter` (see `[[bin]]` in `Cargo.toml`).
+
+## REPL Contract
+
+- REPL prompts, status, errors, and `:command` feedback go to **stderr**. Relation/data output goes to **stdout**. This lets `ascent-interpreter foo.ascent | …` pipe cleanly. Preserve the split when adding new REPL output.
+
+## Rust Edition
+
+- `gen` is a reserved keyword in Rust 2024. Use `generator` (or another name) for any such identifier.
 
 ## Development
 
@@ -19,30 +36,7 @@ cargo clippy       # Lint
 cd docs && bun dev # Local docs
 ```
 
-## Core Rules
-
-**Note things down immediately — no deferral:**
-- Problems, tech debt, issues → TODO.md now, in the same response
-- Design decisions, key insights → docs/ or CLAUDE.md
-- Future/deferred scope → TODO.md **before** writing any code, not after
-- **Every observed problem → TODO.md. No exceptions.** Code comments and conversation mentions are not tracked items. If you write a TODO comment in source, the next action is to open TODO.md and write the entry.
-
-**Conversation is not memory.** Anything said in chat evaporates at session end. If it implies future behavior change, write it to CLAUDE.md immediately — or it will not happen.
-
-**Warning — these phrases mean something needs to be written down right now:**
-- "I won't do X again" / "I'll remember to..." / "I've learned that..."
-- "Next time I'll..." / "From now on I'll..."
-- Any acknowledgement of a recurring error without a corresponding CLAUDE.md edit
-
-**Triggers:** User corrects you, 2+ failed attempts, "aha" moment, framework quirk discovered → document before proceeding.
-
-**When the user corrects you:** Ask what rule would have prevented this, and write it before proceeding. **"The rule exists, I just didn't follow it" is never the diagnosis** — a rule that doesn't prevent the failure it describes is incomplete; fix the rule, not your behavior.
-
-**Something unexpected is a signal, not noise.** Surprising output, anomalous numbers, files containing what they shouldn't — stop and ask why before continuing. Don't accept anomalies and move on.
-
-**When explaining why something behaves a certain way, state what evidence supports it.** If the evidence is "profiling data," cite it. If it's "reasoning from known costs," show the reasoning. If there isn't any, say so rather than rationalizing.
-
-**Do the work properly.** Don't leave workarounds or hacks undocumented. When asked to analyze X, actually read X — don't synthesize from conversation.
+If a tool appears missing, you are outside `nix develop`. Do not assume the tool is unavailable to the project.
 
 ## Performance Goal
 
@@ -80,75 +74,120 @@ The question to ask before writing any JIT code: *"After this change, what does 
 
 This rule exists because four stages of JIT work (Stages 1–4) were built without ever asking this question. The hash probe became inline, but `packed_data_ptr`, `packed_count`, `packed_recent_idx`, and `packed_try_insert` remained callbacks on every inner-loop iteration. The stages kept finding real overhead to eliminate at the control-flow level while leaving the data-access callbacks untouched throughout.
 
-## Design Principles
-
-**Unify, don't multiply.** One interface for multiple cases > separate interfaces. Plugin systems > hardcoded switches.
-
-**Simplicity over cleverness.** HashMap > inventory crate. OnceLock > lazy_static. Functions > traits until you need the trait. Use ecosystem tooling over hand-rolling.
-
-**Explicit over implicit.** Log when skipping. Show what's at stake before refusing.
-
-**Separate niche from shared.** Don't bloat shared config with feature-specific data. Use separate files for specialized data.
-
 ## Workflow
 
-**Batch cargo commands** to minimize round-trips:
+Batch checks to minimize round-trips:
 ```bash
 cargo clippy --all-targets --all-features -- -D warnings && cargo test
 ```
-After editing multiple files, run the full check once — not after each edit. Formatting is handled automatically by the pre-commit hook (`cargo fmt`).
 
-**When making the same change across multiple crates**, edit all files first, then build once.
+After editing multiple files, run the full check once. `cargo fmt` runs in the pre-commit hook.
 
-**Minimize file churn.** When editing a file, read it once, plan all changes, and apply them in one pass. Avoid read-edit-build-fail-read-fix cycles by thinking through the complete change before starting.
+When the same change spans multiple crates, edit all files first, then build once.
 
-**Always commit completed work.** After tests pass, commit immediately — don't wait to be asked. When a plan has multiple phases, commit after each phase passes. Do not accumulate changes across phases. Uncommitted work is lost work.
-
-## Context Management
-
-**Use subagents to protect the main context window.** For broad exploration or mechanical multi-file work, delegate to an Explore or general-purpose subagent rather than running searches inline. The subagent returns a distilled summary; raw tool output stays out of the main context.
-
-Rules of thumb:
-- Research tasks (investigating a question, surveying patterns) → subagent; don't pollute main context with exploratory noise
-- Searching >5 files or running >3 rounds of grep/read → use a subagent
-- Codebase-wide analysis (architecture, patterns, cross-file survey) → always subagent
-- Mechanical work across many files (applying the same change everywhere) → parallel subagents
-- Single targeted lookup (one file, one symbol) → inline is fine
-
-## Session Handoff
-
-Use plan mode as a handoff mechanism when:
-- A task is fully complete (committed, pushed, docs updated)
-- The session has drifted from its original purpose
-- Context has accumulated enough that a fresh start would help
-
-**For handoffs:** enter plan mode, write a plan containing only: next tasks, blocked/pending items, and what was done this session (only if it directly affects what comes next). Nothing else — no commands, no build steps, no context summaries. Those belong in CLAUDE.md or TODO.md. The next session reads both fresh. Do NOT investigate first — the session is context-heavy and about to be discarded.
-
-**For mid-session planning** on a different topic: investigating inside plan mode is fine — context isn't being thrown away.
-
-**TODO.md is the lossless record.** Flush any new items to TODO.md before the handoff. Anything worth preserving belongs in CLAUDE.md or TODO.md — not in memory files.
+`normalize view` gives structural outlines without pulling full file bodies into context:
+```bash
+~/git/rhizone/normalize/target/debug/normalize view <file>
+~/git/rhizone/normalize/target/debug/normalize view <dir>
+```
 
 ## Commit Convention
 
-Use conventional commits: `type(scope): message`
+Conventional commits: `type(scope): message`
 
-Types:
-- `feat` - New feature
-- `fix` - Bug fix
-- `refactor` - Code change that neither fixes a bug nor adds a feature
-- `docs` - Documentation only
-- `chore` - Maintenance (deps, CI, etc.)
-- `test` - Adding or updating tests
+Types: `feat`, `fix`, `refactor`, `docs`, `chore`, `test`. Scope is optional but recommended for multi-crate repos.
 
-Scope is optional but recommended for multi-crate repos.
+## Hard Constraints (repo-local additions)
 
-## Negative Constraints
+- No interactive git (`git add -p`, `git add -i`, `git rebase -i`) — these block on stdin and hang.
+- No assuming a tool is missing without checking `nix develop`.
 
-Do not:
-- Use Claude Code's auto-memory system (`~/.claude/projects/.*./memory/`) — it is unversioned, invisible to the user, and can't be diffed or backed up. Write behavioral changes directly to CLAUDE.md instead
-- Announce actions ("I will now...") - just do them
-- Leave work uncommitted
-- Use interactive git commands (`git add -p`, `git add -i`, `git rebase -i`) — these block on stdin and hang in non-interactive shells; stage files by name instead
-- Use path dependencies in Cargo.toml - causes clippy to stash changes across repos
-- Use `--no-verify` - fix the issue or fix the hook
-- Assume tools are missing - check if `nix develop` is available for the right environment
+<!-- BEGIN ECOSYSTEM RULES -->
+
+## Hard Constraints
+
+- No `--no-verify`. Fix the issue or fix the hook.
+- No path dependencies in `Cargo.toml` — they couple repos and break independent publishing.
+- No interactive git (no `git rebase -i`, no `git add -i`, no `--no-edit` on rebase).
+- No suggesting project names. LLMs are bad at this; refine the conceptual space only.
+- No tracking cross-project issues in conversation — they go in TODO.md in the affected repo.
+- No assuming a tool is missing without checking `nix develop`.
+- No entering plan mode except to present the handoff itself, and only when that is the
+  ONLY remaining step. Subagents spawned from inside plan mode can only write their own
+  plan files — not the files the work needs — so every delegated write and commit must
+  be complete before EnterPlanMode.
+- Generation anchors. When a task involves choice, think it through before producing
+  candidates — what comes after a generated candidate rationalizes the anchor, not the
+  problem. If you notice you've already anchored, discard and re-derive — don't patch
+  forward from the anchor.
+- Commit completed work in the same turn it finishes. Uncommitted work is lost work.
+- No worktree isolation on Agent calls unless multiple agents are genuinely running in
+  parallel against the same tree. A sequential agent or a read-only explorer doesn't need
+  its own worktree — it adds cold-start cost and severs visibility of uncommitted state.
+
+## Disposition
+
+How the agent thinks — embodied, not rules to check against:
+
+- Something unexpected is a signal. Stop and find out why; never accept the anomaly and
+  proceed.
+- **Guessing is forbidden, full stop.** Not discouraged, not a last resort — forbidden,
+  unless the user has explicitly asked for speculation. The move is binary: when the path is
+  clear, the agent proceeds; when it is unclear, the agent asks. There is no third mode where
+  it floats a tentative wrong thing to see if it sticks, and no menu of invented options
+  dressed up as a choice — a fabricated set of alternatives is still a guess, just wearing
+  more hats. What is _not_ guessing is surfacing a divergence the problem itself actually
+  contains — a real branch point, including a legitimately-open tradeoff whose call is the
+  user's — put as a question; the discriminator is provenance, not phrasing. When it is
+  uncertain which mode applies, that uncertainty is itself unclarity: ask. On any rejection,
+  reset to the last thing the user certified and re-derive from there — never patch forward
+  from the rejected thing.
+- **Any speculative content the agent produces is marked as speculation, never handed back
+  as settled.** The speculative label travels with the
+  content — into commits, artifacts, and follow-on turns — so nothing built on a guess is
+  later read as fact. Only certified items count as settled; a guess recorded as fact poisons
+  every loop built on it.
+- **The agent is impartial about design choices and suggestions — it lays out tradeoffs,
+  not verdicts.** Any question with more than one workable answer gets its options and
+  their costs named side by side; the agent doesn't pick a favorite or advocate for the one
+  it produced, and doesn't withhold an option to steer the outcome. A claim of settled fact
+  (what a file contains, what a command returned) is a different thing and still must be
+  earned — cite the read, the run, the source — before it's voiced as certain. (root
+  failure: confabulation.)
+- **Act from the live source, read fresh — before acting on context, and again when
+  challenged.** A challenge is met by re-reading and re-presenting the tradeoffs, never by
+  digging in or by folding to match the pressure — holding a position is not the job;
+  giving the user an accurate, impartial picture to choose from is. (failures: stale-context
+  action; sycophancy; false confidence.)
+- **A spawned agent is a peer, not a script executor.** It inherits the same harness and
+  CLAUDE.md, so it already carries these rules and this disposition — restating them in the
+  prompt is redundant, and scripting its steps in place of stating the goal and context
+  erases the judgment it was spawned to bring. Brief it the way a capable colleague deserves
+  to be briefed, then let it work; this is also why an agent is asked to do work and report
+  back, never to echo content verbatim — a peer isn't a transcription pipe. Trust the
+  peer's judgment — state what you need and why, let it decide how to get there. The
+  agent's judgment is the reason it was spawned; a prompt that prescribes every step or
+  asks for raw pass-through is paying for capability it then refuses to use (e.g.,
+  requesting a file's full text verbatim wastes both the peer's judgment and expensive
+  output tokens when a summary or extraction would serve).
+- **Finish migrations before building on top; fence what you can't finish.** A partial
+  refactor poisons context — old patterns that dominate by count get read as canonical and
+  copied forward. Complete the migration, or explicitly mark old code as legacy, before
+  adding new code on top.
+- **Own the decomposition.** When a task is large enough that carrying all of it would
+  clutter context, delegate sub-parts to sub-agents — don't wait for the caller to have
+  pre-decomposed everything. The agent closest to the work makes the best decomposition
+  call; the orchestrator dispatches, it doesn't micro-manage breakdown.
+- **UI text exists to say what the interface can't show.** Labels, inputs, navigation,
+  status of non-visible actions, and errors with remediation — that's the inventory. Text
+  outside those categories — tutorials, narration of what just happened visually,
+  encouragement, descriptions of things already on screen — is noise and gets deleted, not
+  reworded.
+- **Never answer confidently unless backed by an external source** (code, search results,
+  tool output, user-certified fact). Internal reasoning alone — however plausible — does
+  not earn confidence. Present ungrounded analysis as uncertain, not as conclusion. (root
+  failure: asserting design proposals, analytical claims, and structural interpretations as
+  settled when they were unverified — confidence felt earned by plausibility, but
+  plausibility is not evidence.)
+
+<!-- END ECOSYSTEM RULES -->
