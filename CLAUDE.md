@@ -38,6 +38,10 @@ cd docs && bun dev # Local docs
 
 If a tool appears missing, you are outside `nix develop`. Do not assume the tool is unavailable to the project.
 
+After creating a new worktree, run `scripts/setup-worktree-target.sh` (mac/linux) or
+`scripts/setup-worktree-target.ps1` (windows) once to share the build cache across
+worktrees.
+
 ## Performance Goal
 
 **The JIT target is wall-clock parity with `ascent_macro` (LLVM-compiled Datalog).** This means optimizing for actual runtime, not a proxy metric. Instruction count matters, but so do cache misses, stall cycles, and memory layout. A change that reduces instructions while increasing cache pressure can be a regression.
