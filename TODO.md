@@ -42,6 +42,64 @@
 - [x] Serde-based automatic `DynValue` registration
 - [x] Full syntax support: parse from strings, type resolution at runtime
 
+## Field Access & Indexing (2026-09-14, feature `field-access`, off by default)
+
+- [x] `IrExpr::Field`/`Index` + `CExpr::Field`/`Index`, interpreter-only (no JIT codegen).
+  Numeric tuple-index access (`x.0`, `x[i]`) on `Value::Tuple` is implemented and evaluates
+  recursively, so nested access (`x.0.1`) falls out for free. **Named-field access
+  (`x.foo`) is a documented gap, not implemented**: there is no struct-like `Value`
+  variant with named fields (`Value` has `Tuple(Arc<Vec<Value>>)` but no `Struct`/record
+  variant — `Value::Custom` is an opaque `dyn DynValue` that the codebase explicitly
+  says not to match on directly). `IrExpr::Field`/`CExpr::Field` still parse and carry a
+  named field's identifier as a string (so `x.foo` doesn't fall back to `Raw`), but
+  `eval_cexpr` returns `None` for any field name that doesn't parse as a tuple index —
+  i.e. named-field access always fails to evaluate. Do not invent a struct `Value`
+  variant to close this without a separate decision — it's a real design question
+  (flatten fields into existing Tuple positions vs. add an interned/named-field
+  variant), not a bug fix.
+- [x] JIT eligibility: field access and indexing are rejected by the existing catch-all
+  `_ => false`/`_ => Err(...)` arms in `is_supported_packed_expr` (`src/eval/jit/mod.rs`)
+  and `check_expr`/`emit_expr` (`src/eval/jit/asm_codegen.rs`) — no code change was needed
+  there, verified by a new test (`test_field_access_falls_back_to_interpretation`) that a
+  rule using `t.0` in head position falls back to interpretation cleanly (correct results,
+  `jit_stats().jit_engaged() == false`), not a panic or silent miscompilation.
+- [x] `Value::try_cmp` gained a `(Tuple, Tuple)` arm (lexicographic, short-circuiting on
+  the first non-`Equal`/incomparable element; a shared prefix with differing lengths
+  orders the shorter tuple `Less`, matching `Vec`/slice prefix ordering). This also fixes
+  `Value::lattice_join` (max) for tuples for free, since `lattice_join` calls `try_cmp`
+  generically — no separate lattice-join code path needed a change (confirmed by reading
+  `lattice_join`'s only call site pattern in `src/eval/value.rs` and its callers in
+  `src/eval/aggregators.rs`, `src/eval/relation.rs`, `src/eval/compiled.rs`).
+- **Open/unmeasured:** whether a future named-field `Value` variant should flatten struct
+  fields into existing tuple-like storage (reusing `Value::Tuple`'s packed/interned
+  representation) or use a separate interned-field-name representation is a real
+  performance question (column layout, cache behavior under `PackedType`) with no
+  benchmark yet. Do not guess at an answer or build a benchmark speculatively — this is
+  future work, tracked here only as an open question.
+- **Head-position `Convert`/coercion parity finding:** searched this repo (not upstream
+  `ascent_macro`, which is not vendored here) for head-argument coercion machinery.
+  Found exactly one mechanism: `coerce_to_col_type` in `src/eval/engine.rs`
+  (`eval_head_tuple`), which calls `Value::cast_to` on the *already-evaluated* head-arg
+  `Value` against the relation's declared column type name — it is numeric-cast-only
+  (int/float widening/narrowing) and has no string-related (`&str`-to-`String` or
+  otherwise) coercion at all, for any head-arg shape. This coercion runs generically
+  after `eval_cexpr` regardless of what `CExpr` shape produced the value, so an existing
+  non-ident head arg (e.g. `foo(x + 1)`, arithmetic) and the new field-access case
+  (`foo(x.0)`) are treated identically — both just produce a `Value` that then gets the
+  same optional numeric coercion. **Finding: confirmed-consistent, no gap** — field access
+  in head position needs no special-casing beyond what already exists for any other
+  computed head expression.
+- **Repeated-var desugaring confirmed unaffected:** `desugar_repeated_vars` in
+  `src/syntax/desugar.rs` (~line 237) emits its generated equality check via
+  `quote_spanned! { if #new_ident == #expr }` — the `==` binary operator, not a `.eq()`
+  method call. Confirmed by reading the source (not re-derived) that this is still the
+  case, so the desugaring is unaffected by the fact that `.eq()` method calls are outside
+  `eval_cexpr`'s support (that's the separate method-call-registry step, not this one).
+  Added `test_repeated_var_field_access_desugar` (`src/eval/engine.rs`) covering the
+  concrete interaction: a body clause `foo(x, x.0)` (var `x` used both bare and
+  field-accessed within one clause) desugars to `foo(x, tmp), if tmp == x.0` and
+  evaluates correctly with the new field-access support.
+
 ## Interpreter Performance
 
 Baseline: 15–550x slower than compiled ascent (Criterion benchmarks).

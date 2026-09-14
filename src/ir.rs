@@ -42,6 +42,17 @@ pub enum IrExpr {
     MethodCall(Box<IrExpr>, String, Vec<IrExpr>),
     Cast(Box<IrExpr>, String),
     Array(Vec<IrExpr>),
+    /// Field/tuple-index access (`x.foo`, `x.0`). The second element is the
+    /// field name as written in source — a decimal digit string for tuple
+    /// index access (`"0"`, `"1"`, ...) or an identifier for named-field
+    /// access. Only tuple-index access on `Value::Tuple` is currently
+    /// evaluable; named-field access has no representable `Value` target
+    /// (see TODO.md) and evaluates to `None`.
+    #[cfg(feature = "field-access")]
+    Field(Box<IrExpr>, String),
+    /// Indexing expression (`x[i]`).
+    #[cfg(feature = "field-access")]
+    Index(Box<IrExpr>, Box<IrExpr>),
     /// Opaque expression serialized as tokens. Re-parsed at eval time.
     Raw(String),
 }
@@ -201,6 +212,19 @@ pub fn lower_expr(expr: syn::Expr) -> IrExpr {
             }
         }
         syn::Expr::Array(arr) => IrExpr::Array(arr.elems.into_iter().map(lower_expr).collect()),
+        #[cfg(feature = "field-access")]
+        syn::Expr::Field(f) => {
+            let name = match &f.member {
+                syn::Member::Named(ident) => ident.to_string(),
+                syn::Member::Unnamed(idx) => idx.index.to_string(),
+            };
+            IrExpr::Field(Box::new(lower_expr(*f.base)), name)
+        }
+        #[cfg(feature = "field-access")]
+        syn::Expr::Index(i) => IrExpr::Index(
+            Box::new(lower_expr(*i.expr)),
+            Box::new(lower_expr(*i.index)),
+        ),
         other => IrExpr::Raw(other.to_token_stream().to_string()),
     }
 }

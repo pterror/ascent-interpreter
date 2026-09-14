@@ -159,6 +159,8 @@ fn emit(expr: &CExpr, program: &mut BytecodeProgram) -> Option<()> {
         | CExpr::Array(_)
         | CExpr::Dynamic(_)
         | CExpr::Bytecode(_) => return None,
+        #[cfg(feature = "field-access")]
+        CExpr::Field(..) | CExpr::Index(..) => return None,
     }
     Some(())
 }

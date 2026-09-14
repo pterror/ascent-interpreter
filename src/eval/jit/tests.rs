@@ -433,6 +433,54 @@ fn test_packed_jit_arithmetic_condition() {
     );
 }
 
+#[cfg(all(feature = "specialized", feature = "field-access"))]
+#[test]
+fn test_field_access_falls_back_to_interpretation() {
+    // Field access in a head arg is not JIT-eligible (see `is_supported_packed_expr`'s
+    // catch-all in `src/eval/jit/mod.rs` and `check_expr`'s catch-all in
+    // `src/eval/jit/asm_codegen.rs`). This must be a clean fallback to interpretation
+    // — not a panic, and not silent (incorrect) JIT eligibility.
+    let ast: AscentProgram = syn::parse_str(
+        r#"
+            relation pairs(i32, (i32, i32));
+            relation firsts(i32, i32);
+            firsts(x, t.0) <-- pairs(x, t);
+        "#,
+    )
+    .expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+    let mut engine = Engine::new(program);
+    engine.enable_jit().expect("JIT init should succeed");
+    engine.insert(
+        "pairs",
+        vec![
+            Value::I32(1),
+            Value::tuple(vec![Value::I32(10), Value::I32(20)]),
+        ],
+    );
+    engine.run();
+
+    let results: Vec<Vec<Value>> = engine
+        .relation("firsts")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    assert_eq!(
+        results,
+        vec![vec![Value::I32(1), Value::I32(10)]],
+        "interpreter fallback must still produce correct results for field access"
+    );
+
+    let stats = engine.jit_stats();
+    assert!(
+        !stats.jit_engaged(),
+        "field access is not yet JIT-eligible and must fall back to interpretation, \
+         but the JIT reported engagement: {:?}",
+        stats.fallback_strata
+    );
+}
+
 // ─── Stratum meta-function tests ────────────────────────────────────
 
 /// These tests exercise the stratum-level JIT path, which compiles

@@ -28,6 +28,7 @@ serde = ["dep:serde"]
 specialized = []
 jit = []
 jit-asm = ["jit", "specialized", "dep:dynasmrt"]
+field-access = []
 
 [package.metadata.docs.rs]
 all-features = false

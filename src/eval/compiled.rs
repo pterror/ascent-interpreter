@@ -53,6 +53,12 @@ pub(crate) enum CExpr {
     Cast(Box<CExpr>, String),
     /// Array expression (evaluated as tuple).
     Array(Vec<CExpr>),
+    /// Field/tuple-index access (`x.foo`, `x.0`). See `IrExpr::Field`.
+    #[cfg(feature = "field-access")]
+    Field(Box<CExpr>, String),
+    /// Indexing expression (`x[i]`).
+    #[cfg(feature = "field-access")]
+    Index(Box<CExpr>, Box<CExpr>),
     /// Flat bytecode for complex expressions (eliminates recursive tree-walk).
     Bytecode(BytecodeProgram),
     /// Fallback: expressions not yet compiled (blocks, if-let, etc).
@@ -298,6 +304,12 @@ fn cexpr_vars_defined(expr: &CExpr, defined: &FxHashSet<VarId>) -> bool {
         }
         CExpr::Bytecode(bc) => bc.referenced_vars.iter().all(|id| defined.contains(id)),
         CExpr::Dynamic(_) => false,
+        #[cfg(feature = "field-access")]
+        CExpr::Field(base, _) => cexpr_vars_defined(base, defined),
+        #[cfg(feature = "field-access")]
+        CExpr::Index(base, index) => {
+            cexpr_vars_defined(base, defined) && cexpr_vars_defined(index, defined)
+        }
     }
 }
 
@@ -349,6 +361,13 @@ fn cexpr_referenced_vars(expr: &CExpr, vars: &mut FxHashSet<VarId>) {
             }
         }
         CExpr::Dynamic(_) => {} // conservative: unknown vars
+        #[cfg(feature = "field-access")]
+        CExpr::Field(base, _) => cexpr_referenced_vars(base, vars),
+        #[cfg(feature = "field-access")]
+        CExpr::Index(base, index) => {
+            cexpr_referenced_vars(base, vars);
+            cexpr_referenced_vars(index, vars);
+        }
     }
 }
 
@@ -371,6 +390,10 @@ fn cexpr_has_dynamic(expr: &CExpr) -> bool {
             cexpr_has_dynamic(recv) || args.iter().any(cexpr_has_dynamic)
         }
         CExpr::Bytecode(_) => false,
+        #[cfg(feature = "field-access")]
+        CExpr::Field(base, _) => cexpr_has_dynamic(base),
+        #[cfg(feature = "field-access")]
+        CExpr::Index(base, index) => cexpr_has_dynamic(base) || cexpr_has_dynamic(index),
     }
 }
 
@@ -681,6 +704,15 @@ fn compile_expr_inner(expr: &IrExpr, interner: &VarInterner) -> CExpr {
                 .map(|e| compile_expr_inner(e, interner))
                 .collect(),
         ),
+        #[cfg(feature = "field-access")]
+        IrExpr::Field(base, name) => {
+            CExpr::Field(Box::new(compile_expr_inner(base, interner)), name.clone())
+        }
+        #[cfg(feature = "field-access")]
+        IrExpr::Index(base, index) => CExpr::Index(
+            Box::new(compile_expr_inner(base, interner)),
+            Box::new(compile_expr_inner(index, interner)),
+        ),
         IrExpr::Raw(raw) => {
             // Re-parse to syn::Expr for Dynamic fallback
             match syn::parse_str::<syn::Expr>(raw) {
@@ -903,6 +935,41 @@ pub(crate) fn eval_cexpr(
             Some(reg) => eval_expr_with_registry(expr, bindings, reg, interner),
             None => eval_expr(expr, bindings, interner),
         },
+        #[cfg(feature = "field-access")]
+        CExpr::Field(base, name) => {
+            let base = eval_cexpr(base, bindings, registry, interner)?;
+            eval_field_access(&base, name)
+        }
+        #[cfg(feature = "field-access")]
+        CExpr::Index(base, index) => {
+            let base = eval_cexpr(base, bindings, registry, interner)?;
+            let index = eval_cexpr(index, bindings, registry, interner)?;
+            let idx = index.as_i64()?;
+            let idx: usize = idx.try_into().ok()?;
+            eval_index_access(&base, idx)
+        }
+    }
+}
+
+/// Project a named/numeric field off a `Value`.
+///
+/// Only numeric tuple-index access on `Value::Tuple` is currently
+/// representable — there is no struct-like `Value` variant with named
+/// fields, so named-field access (`x.foo`) returns `None`. See TODO.md.
+#[cfg(feature = "field-access")]
+fn eval_field_access(base: &Value, name: &str) -> Option<Value> {
+    match name.parse::<usize>() {
+        Ok(idx) => eval_index_access(base, idx),
+        Err(_) => None, // named-field access: no representable Value target
+    }
+}
+
+/// Project index `idx` off a `Value` (currently only `Value::Tuple`).
+#[cfg(feature = "field-access")]
+fn eval_index_access(base: &Value, idx: usize) -> Option<Value> {
+    match base {
+        Value::Tuple(elems) => elems.get(idx).cloned(),
+        _ => None,
     }
 }
 

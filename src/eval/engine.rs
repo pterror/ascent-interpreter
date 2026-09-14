@@ -3305,6 +3305,76 @@ mod tests {
         engine
     }
 
+    #[cfg(feature = "field-access")]
+    #[test]
+    fn test_field_access_tuple_index() {
+        let mut engine = run_program(
+            r#"
+            relation pairs(i32, (i32, i32));
+            relation firsts(i32, i32);
+            pairs(1, (10, 20));
+            pairs(2, (30, 40));
+            firsts(x, t.0) <-- pairs(x, t);
+        "#,
+        );
+        let firsts = engine.relation("firsts").unwrap();
+        assert!(firsts.contains(&[Value::I32(1), Value::I32(10)]));
+        assert!(firsts.contains(&[Value::I32(2), Value::I32(30)]));
+    }
+
+    #[cfg(feature = "field-access")]
+    #[test]
+    fn test_index_access() {
+        let mut engine = run_program(
+            r#"
+            relation pairs(i32, (i32, i32));
+            relation seconds(i32, i32);
+            pairs(1, (10, 20));
+            seconds(x, t[1]) <-- pairs(x, t);
+        "#,
+        );
+        let seconds = engine.relation("seconds").unwrap();
+        assert!(seconds.contains(&[Value::I32(1), Value::I32(20)]));
+    }
+
+    #[cfg(feature = "field-access")]
+    #[test]
+    fn test_nested_field_access() {
+        // `t.0.1` — projecting one level, then projecting again on the result —
+        // should fall out for free from the recursive Field evaluation.
+        let mut engine = run_program(
+            r#"
+            relation nested(i32, ((i32, i32), i32));
+            relation projected(i32, i32);
+            nested(1, ((10, 20), 30));
+            projected(x, t.0.1) <-- nested(x, t);
+        "#,
+        );
+        let projected = engine.relation("projected").unwrap();
+        assert!(projected.contains(&[Value::I32(1), Value::I32(20)]));
+    }
+
+    #[cfg(feature = "field-access")]
+    #[test]
+    fn test_repeated_var_field_access_desugar() {
+        // `foo(x, x.0)` repeats `x` within one clause (once bare, once under
+        // field-access), which `desugar_repeated_vars` rewrites to
+        // `foo(x, tmp), if tmp == x.0`. This exercises the interaction between
+        // that pre-existing desugaring and the new field-access evaluation.
+        let mut engine = run_program(
+            r#"
+            relation foo((i32, i32), i32);
+            relation matched((i32, i32));
+            foo((1, 2), 1);
+            foo((3, 4), 99);
+            matched(x) <-- foo(x, x.0);
+        "#,
+        );
+        let matched = engine.relation("matched").unwrap();
+        assert!(matched.contains(&[Value::tuple(vec![Value::I32(1), Value::I32(2)])]));
+        assert!(!matched.contains(&[Value::tuple(vec![Value::I32(3), Value::I32(4)])]));
+    }
+
     #[test]
     fn test_unsuffixed_literal_coercion() {
         // Unsuffixed literals default to i32 in the evaluator, but should be

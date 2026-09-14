@@ -775,6 +775,20 @@ impl Value {
             // Dual reverses the ordering
             (Value::Dual(a), Value::Dual(b)) => b.try_cmp(a),
             (Value::Custom(a), Value::Custom(b)) => a.cmp_box(b.as_ref()),
+            // Lexicographic comparison, short-circuiting on the first
+            // non-Equal (or incomparable) pairwise element; a shared prefix
+            // with differing lengths orders the shorter tuple as Less
+            // (Vec/slice-style prefix ordering).
+            #[cfg(feature = "field-access")]
+            (Value::Tuple(a), Value::Tuple(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    match x.try_cmp(y) {
+                        Some(std::cmp::Ordering::Equal) => continue,
+                        other => return other,
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            }
             _ => None,
         }
     }
@@ -940,6 +954,45 @@ mod tests {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "({}, {})", self.x, self.y)
         }
+    }
+
+    #[cfg(feature = "field-access")]
+    #[test]
+    fn test_tuple_try_cmp() {
+        use std::cmp::Ordering;
+
+        // Equal tuples.
+        let a = Value::tuple(vec![Value::I32(1), Value::I32(2)]);
+        let b = Value::tuple(vec![Value::I32(1), Value::I32(2)]);
+        assert_eq!(a.try_cmp(&b), Some(Ordering::Equal));
+
+        // Differ at the first index: that pairwise result decides it.
+        let a = Value::tuple(vec![Value::I32(1), Value::I32(9)]);
+        let b = Value::tuple(vec![Value::I32(2), Value::I32(0)]);
+        assert_eq!(a.try_cmp(&b), Some(Ordering::Less));
+
+        // Differ at the second index (first index equal): lexicographic.
+        let a = Value::tuple(vec![Value::I32(1), Value::I32(2)]);
+        let b = Value::tuple(vec![Value::I32(1), Value::I32(3)]);
+        assert_eq!(a.try_cmp(&b), Some(Ordering::Less));
+        assert_eq!(b.try_cmp(&a), Some(Ordering::Greater));
+
+        // Incomparable element (mismatched Custom concrete types) short-circuits
+        // to None, even though a later element would otherwise decide it.
+        let a = Value::tuple(vec![Value::custom(Point { x: 1, y: 2 }), Value::I32(1)]);
+        let b = Value::tuple(vec![Value::custom(42i64), Value::I32(0)]);
+        assert_eq!(a.try_cmp(&b), None);
+
+        // Shared prefix, differing lengths: shorter tuple is Less.
+        let short = Value::tuple(vec![Value::I32(1)]);
+        let long = Value::tuple(vec![Value::I32(1), Value::I32(2)]);
+        assert_eq!(short.try_cmp(&long), Some(Ordering::Less));
+        assert_eq!(long.try_cmp(&short), Some(Ordering::Greater));
+
+        // lattice_join (max) falls out of try_cmp automatically for tuples.
+        let a = Value::tuple(vec![Value::I32(1), Value::I32(5)]);
+        let b = Value::tuple(vec![Value::I32(1), Value::I32(9)]);
+        assert_eq!(a.lattice_join(&b), Some(b));
     }
 
     #[test]
