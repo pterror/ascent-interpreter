@@ -13,7 +13,9 @@ use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 #[cfg(feature = "specialized")]
-use crate::eval::specialized::{PackedStorage, try_packed_col_types};
+use crate::eval::specialized::{
+    PackedStorage, try_packed_col_types, try_packed_col_types_with_registry,
+};
 use crate::eval::value::{Tuple, Value};
 
 /// Opaque identifier for a fact source (file, REPL input, module, etc.).
@@ -563,6 +565,28 @@ impl Relation {
     pub fn new_auto(arity: usize, is_lattice: bool, _col_types: &[Option<String>]) -> Self {
         #[cfg(feature = "specialized")]
         if !is_lattice && let Some(packed_types) = try_packed_col_types(_col_types) {
+            return Relation::Packed(PackedStorage::new(packed_types));
+        }
+        Relation::Generic(RelationStorage::with_lattice(arity, is_lattice))
+    }
+
+    /// Like [`Relation::new_auto`], but also classifies columns declared with a
+    /// registered custom type name (via `TypeRegistry`) as packable, routing them
+    /// to the type's `HashInternTable`. Used by `Engine` call sites where a
+    /// `TypeRegistry` is available (relation creation may still race registration —
+    /// see `Engine::register_type`'s relation-upgrade step for the case where a
+    /// relation is created before its column's custom type is registered).
+    #[cfg_attr(not(feature = "specialized"), allow(unused_variables))]
+    pub fn new_auto_with_registry(
+        arity: usize,
+        is_lattice: bool,
+        col_types: &[Option<String>],
+        registry: &crate::eval::engine::TypeRegistry,
+    ) -> Self {
+        #[cfg(feature = "specialized")]
+        if !is_lattice
+            && let Some(packed_types) = try_packed_col_types_with_registry(col_types, registry)
+        {
             return Relation::Packed(PackedStorage::new(packed_types));
         }
         Relation::Generic(RelationStorage::with_lattice(arity, is_lattice))

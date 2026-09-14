@@ -3,15 +3,16 @@
 //! `Value::Interned(Arc<dyn InternTable>, u32)` is the universal representation
 //! for interned values. Strings use this module's `StringTable`.
 //!
-//! `specialized::HashInternTable` also implements `InternTable` and is intended
-//! to extend interning to arbitrary `Hash + Eq` Rust types, but it is **not
-//! wired up**: it has no call sites (`HashInternTable::new` is never
-//! constructed anywhere in the repo), `PackedType::from_type_name` does not
-//! route custom type names to it, and `Engine::register_type` only registers
-//! constructor/destructor closures for the generic `Value::Custom` path — it
-//! never touches `PackedType`/`PackedStorage`. Custom Rust types registered
-//! via `TypeRegistry` do not currently participate in `PackedStorage`/JIT
-//! packed evaluation. See TODO.md.
+//! `specialized::HashInternTable` also implements `InternTable` and extends
+//! interning to custom types registered via `Engine::register_type`. Unlike
+//! `StringTable` (one process-global instance), there is one `HashInternTable`
+//! per registered type name, obtained via `specialized::custom_intern_table` —
+//! itself a process-global registry keyed by name, for the same reason
+//! `StringTable` is process-global: JIT-compiled code bakes the table's `Arc`
+//! address as an immediate, and that address must stay valid and identical
+//! across engines that share a compiled `JitCompiler`. See TODO.md for the
+//! remaining custom-type gaps (field access / method-call registry, tuple
+//! column ordering).
 //!
 //! The global `StringTable` is shared across all threads. A single `Mutex`
 //! guards both the `to_id` map and `to_val` vector together so that
@@ -103,6 +104,14 @@ impl InternTable for StringTable {
 
     fn resolve_str(&self, id: u32) -> Option<&str> {
         Some(self.resolve(id))
+    }
+
+    fn to_value(&self, id: u32) -> Option<Value> {
+        // Strings are meant to stay interned — reproduce the same `Value::Interned`
+        // representation `PackedType::unpack` previously built directly. `self` is
+        // always the process-global table (there is only one `StringTable`), so
+        // `string_table()` yields the same `Arc` identity callers expect.
+        Some(Value::Interned(global_table() as Arc<dyn InternTable>, id))
     }
 
     fn type_name(&self) -> &str {

@@ -58,6 +58,24 @@ pub trait InternTable: Send + Sync {
         None
     }
 
+    /// Resolve an id back to the original `Value` it was packed from.
+    ///
+    /// Used by `PackedType::unpack` to reconstruct the correct `Value` variant for
+    /// packed-storage columns. For `StringTable` this reproduces the existing
+    /// `Value::Interned` representation (strings are meant to stay interned). For
+    /// `HashInternTable` (custom registered types) this returns the original
+    /// `Value::Custom` that was packed — returning `Value::Interned` instead would
+    /// be wrong: `match_pattern`'s `TupleStruct` arm and `PackedType::pack`'s
+    /// type-check both expect `Value::Custom` for custom types, and a `Value::Interned`
+    /// there silently fails pattern matches and downgrades the whole relation to
+    /// generic storage on re-insertion.
+    ///
+    /// Returns `None` when the id/table combination is unsupported; callers should
+    /// fall back to a reasonable default (see `PackedType::unpack`).
+    fn to_value(&self, _id: u32) -> Option<Value> {
+        None
+    }
+
     /// Return the human-readable type name for values in this table
     /// (e.g. `"String"` for `StringTable`).
     fn type_name(&self) -> &str {

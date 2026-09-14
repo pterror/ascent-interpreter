@@ -351,6 +351,7 @@ impl Engine {
     pub fn new(program: Program) -> Self {
         let mut relations = FxHashMap::default();
         let mut column_types = FxHashMap::default();
+        let type_registry = TypeRegistry::new();
 
         for (name, rel) in &program.relations {
             let arity = rel.column_types.len();
@@ -364,7 +365,7 @@ impl Engine {
                 .collect();
             relations.insert(
                 name.clone(),
-                Relation::new_auto(arity, rel.is_lattice, &types),
+                Relation::new_auto_with_registry(arity, rel.is_lattice, &types, &type_registry),
             );
             column_types.insert(name.clone(), types);
         }
@@ -373,7 +374,7 @@ impl Engine {
             program,
             relations,
             column_types,
-            type_registry: TypeRegistry::new(),
+            type_registry,
             var_interner: VarInterner::default(),
             var_count: 0,
             source_names: FxHashMap::default(),
@@ -487,7 +488,56 @@ impl Engine {
             .insert(name.clone(), Box::new(constructor));
         self.type_registry
             .destructors
-            .insert(name, Box::new(destructor));
+            .insert(name.clone(), Box::new(destructor));
+
+        // Relations are constructed eagerly in `Engine::new`/`update_program`, which
+        // normally run before `register_type` — so a relation whose column is declared
+        // with this type name was created before the type was known and fell back to
+        // generic storage. Now that the type is registered, upgrade any such relation
+        // to packed storage so it participates in JIT packed evaluation.
+        //
+        // Only relations that are still empty (no tuples inserted yet) are upgraded:
+        // migrating already-inserted `Value` data from generic to packed storage would
+        // require re-packing every existing tuple, which is out of scope for wiring up
+        // eligibility (the normal call order — register types, then insert facts, then
+        // run — never hits this case; see the module doc / TODO.md).
+        #[cfg(feature = "specialized")]
+        {
+            let candidates: Vec<String> = self
+                .column_types
+                .iter()
+                .filter(|(_, col_types)| {
+                    col_types
+                        .iter()
+                        .any(|t| t.as_deref() == Some(name.as_str()))
+                })
+                .map(|(rel_name, _)| rel_name.clone())
+                .collect();
+            for rel_name in candidates {
+                let Some(rel) = self.relations.get(&rel_name) else {
+                    continue;
+                };
+                if rel.is_packed() || !rel.is_empty() {
+                    continue;
+                }
+                let Some(col_types) = self.column_types.get(&rel_name) else {
+                    continue;
+                };
+                if let Some(packed_types) =
+                    crate::eval::specialized::try_packed_col_types_with_registry(
+                        col_types,
+                        &self.type_registry,
+                    )
+                {
+                    self.relations.insert(
+                        rel_name,
+                        Relation::Packed(crate::eval::specialized::PackedStorage::new(
+                            packed_types,
+                        )),
+                    );
+                }
+            }
+        }
     }
 
     /// Returns a reference to the type registry.
@@ -829,9 +879,10 @@ impl Engine {
                     crate::ir::IrType::Complex(_) => None,
                 })
                 .collect();
-            self.relations
-                .entry(name.clone())
-                .or_insert_with(|| Relation::new_auto(arity, rel.is_lattice, &types));
+            let type_registry = &self.type_registry;
+            self.relations.entry(name.clone()).or_insert_with(|| {
+                Relation::new_auto_with_registry(arity, rel.is_lattice, &types, type_registry)
+            });
             self.column_types
                 .entry(name.clone())
                 .or_insert_with(|| types);

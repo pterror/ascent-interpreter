@@ -1273,3 +1273,321 @@ fn test_packed_jit_string_ordering_comparison() {
         "sorted",
     );
 }
+
+// ─── HashInternTable / registered-custom-type packed storage wiring ──────────
+//
+// These tests exercise `Engine::register_type` participating in `PackedStorage`/JIT
+// packed evaluation via `HashInternTable` (see `specialized::custom_intern_table`).
+
+/// A registered custom type used by the tests below. Implements the traits
+/// `DynValue`'s blanket impl requires (`Clone + Eq + Hash + Ord + Debug + Display`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Pt {
+    x: i32,
+    y: i32,
+}
+
+impl std::fmt::Display for Pt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pt({}, {})", self.x, self.y)
+    }
+}
+
+fn register_pt(engine: &mut Engine) {
+    engine.register_type(
+        "Pt",
+        |args| {
+            let x = args.first()?.as_i32()?;
+            let y = args.get(1)?.as_i32()?;
+            Some(Value::custom(Pt { x, y }))
+        },
+        |val| {
+            let p = val.downcast_custom::<Pt>()?;
+            Some(vec![Value::I32(p.x), Value::I32(p.y)])
+        },
+    );
+}
+
+/// Test 1: `assert_packed_jit_equivalence`-shaped check for a relation whose column
+/// is a registered custom type — asserts both packed storage AND JIT engagement.
+/// Unlike `assert_packed_jit_equivalence`, `register_type` must run on each engine
+/// before facts are inserted, so this reimplements the comparison inline.
+#[cfg(feature = "specialized")]
+#[test]
+fn test_custom_type_packed_jit_equivalence() {
+    let src = r#"
+        relation data(i32, Pt);
+        relation same_x(i32, i32);
+        same_x(a, b) <-- data(a, p), data(b, p);
+    "#;
+    let ast: AscentProgram = syn::parse_str(src).expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+
+    let facts = [
+        (0i32, Pt { x: 1, y: 2 }),
+        (1i32, Pt { x: 1, y: 2 }),
+        (2i32, Pt { x: 3, y: 4 }),
+    ];
+
+    // Interpreted baseline.
+    let mut engine_interp = Engine::new(program.clone());
+    register_pt(&mut engine_interp);
+    for (a, p) in &facts {
+        engine_interp
+            .insert("data", vec![Value::I32(*a), Value::custom(p.clone())])
+            .unwrap();
+    }
+    engine_interp.run().unwrap();
+    let mut interp_results: Vec<Vec<Value>> = engine_interp
+        .relation("same_x")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    interp_results.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+
+    // JIT run.
+    let mut engine_jit = Engine::new(program);
+    register_pt(&mut engine_jit);
+    engine_jit.enable_jit().expect("JIT init should succeed");
+    for (a, p) in &facts {
+        engine_jit
+            .insert("data", vec![Value::I32(*a), Value::custom(p.clone())])
+            .unwrap();
+    }
+    engine_jit.run().unwrap();
+
+    let stats = engine_jit.jit_stats();
+    assert!(
+        stats.jit_engaged(),
+        "expected JIT engagement for a registered-custom-type relation, but every \
+         stratum fell back to interpretation: {:?}",
+        stats.fallback_strata
+    );
+
+    engine_jit.materialize();
+
+    assert!(
+        engine_jit.relation("data").unwrap().is_packed(),
+        "relation 'data' (declared with registered custom type `Pt`) expected Packed \
+         storage now that HashInternTable is wired up"
+    );
+
+    let mut jit_results: Vec<Vec<Value>> = engine_jit
+        .relation("same_x")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    jit_results.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+
+    assert_eq!(
+        interp_results, jit_results,
+        "JIT results differ from interpreted for relation 'same_x'"
+    );
+}
+
+/// Test 2 (Bug 1 regression): pattern-matching a value read back from packed storage
+/// against the registered type's `TupleStruct` destructor must actually succeed.
+/// Before the fix, `unpack` produced `Value::Interned` for custom types, so
+/// `downcast_custom` returned `None` and the match silently returned `false`.
+#[test]
+fn test_custom_type_readback_pattern_match_succeeds() {
+    let src = r#"
+        relation data(i32, Pt);
+        relation matched(i32);
+        matched(a) <-- data(a, p), if let Pt(x, y) = p, if x == y;
+    "#;
+    let ast: AscentProgram = syn::parse_str(src).expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+
+    let mut engine = Engine::new(program);
+    register_pt(&mut engine);
+    engine
+        .insert(
+            "data",
+            vec![Value::I32(0), Value::custom(Pt { x: 5, y: 5 })],
+        )
+        .unwrap();
+    engine
+        .insert(
+            "data",
+            vec![Value::I32(1), Value::custom(Pt { x: 1, y: 2 })],
+        )
+        .unwrap();
+    engine.run().unwrap();
+
+    let results: Vec<Vec<Value>> = engine
+        .relation("matched")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    assert_eq!(
+        results,
+        vec![vec![Value::I32(0)]],
+        "expected the TupleStruct destructor match on a packed-storage-read-back \
+         custom value to succeed for x == y and fail for x != y"
+    );
+}
+
+/// Test 3 (Bug 1 regression): re-inserting a value read back from packed storage
+/// (into the same or another relation) must not downgrade the relation to generic
+/// storage. Before the fix, the read-back `Value::Interned` failed `pack_tuple`'s
+/// type check against the `HashInternTable`-backed column, triggering a downgrade.
+#[cfg(feature = "specialized")]
+#[test]
+fn test_custom_type_readback_reinsert_stays_packed() {
+    let src = r#"
+        relation data(i32, Pt);
+        relation copy(i32, Pt);
+        copy(a, p) <-- data(a, p);
+    "#;
+    let ast: AscentProgram = syn::parse_str(src).expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+
+    let mut engine = Engine::new(program);
+    register_pt(&mut engine);
+    engine
+        .insert(
+            "data",
+            vec![Value::I32(0), Value::custom(Pt { x: 7, y: 8 })],
+        )
+        .unwrap();
+    engine.run().unwrap();
+    engine.materialize();
+
+    assert!(
+        engine.relation("data").unwrap().is_packed(),
+        "source relation 'data' should be packed"
+    );
+    assert!(
+        engine.relation("copy").unwrap().is_packed(),
+        "'copy' should stay Packed after the rule re-inserts a value read back from \
+         'data' packed storage — a downgrade to Generic here is exactly Bug 1's \
+         re-insertion failure mode"
+    );
+
+    let copy_results: Vec<Vec<Value>> = engine
+        .relation("copy")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    assert_eq!(copy_results.len(), 1);
+    assert_eq!(copy_results[0][0], Value::I32(0));
+    assert_eq!(
+        copy_results[0][1].downcast_custom::<Pt>(),
+        Some(&Pt { x: 7, y: 8 })
+    );
+}
+
+/// Test 4 (Bug 2): two engines share one JIT compiler (`share_jit_compiler`) and each
+/// registers the same-named custom type with different underlying data. Proves the
+/// chosen fix (process-global `HashInternTable` keyed by type name — option (a) in the
+/// plan) actually prevents cross-engine pointer contamination: both engines resolve
+/// the same intern table `Arc` for `"Pt"`, so JIT code compiled while sharing the
+/// compiler bakes an address that is valid (and correct) for both engines.
+///
+/// Note on semantics: with option (a), engine A and engine B do *not* have isolated
+/// per-engine tables for "Pt" — they share one process-global id space, matching how
+/// the existing global `StringTable` already behaves. This test therefore proves
+/// "no dangling/mismatched pointer, and both engines still get correct per-value
+/// results" rather than "table isolation across engines" (option (b) would have
+/// provided the latter, at the cost of plumbing the table pointer through the JIT
+/// runtime context and into `stratum_fingerprint`).
+#[cfg(all(feature = "specialized", feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn test_custom_type_shared_jit_compiler_two_engines() {
+    let src = r#"
+        relation data(i32, Pt);
+        relation same_x(i32, i32);
+        same_x(a, b) <-- data(a, p), data(b, p);
+    "#;
+
+    let ast_a: AscentProgram = syn::parse_str(src).expect("parse A");
+    let program_a = Program::from_ast(ast_a).expect("lower A");
+    let ast_b: AscentProgram = syn::parse_str(src).expect("parse B");
+    let program_b = Program::from_ast(ast_b).expect("lower B");
+
+    // Engine A's data.
+    let mut engine_a = Engine::new(program_a);
+    register_pt(&mut engine_a);
+    engine_a.enable_jit().expect("JIT init");
+    engine_a
+        .insert(
+            "data",
+            vec![Value::I32(0), Value::custom(Pt { x: 1, y: 1 })],
+        )
+        .unwrap();
+    engine_a
+        .insert(
+            "data",
+            vec![Value::I32(1), Value::custom(Pt { x: 1, y: 1 })],
+        )
+        .unwrap();
+    engine_a.run().unwrap();
+    engine_a.materialize();
+
+    let a_results: Vec<Vec<Value>> = engine_a
+        .relation("same_x")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    assert!(
+        !a_results.is_empty(),
+        "A: expected at least one same_x pair"
+    );
+
+    // Share the compiled JIT with engine B, which registers "Pt" independently with
+    // DIFFERENT underlying data than A used.
+    let shared = engine_a.share_jit_compiler().expect("share JIT");
+    let mut engine_b = Engine::new(program_b);
+    register_pt(&mut engine_b);
+    engine_b.set_jit_compiler(shared);
+    engine_b
+        .insert(
+            "data",
+            vec![Value::I32(10), Value::custom(Pt { x: 9, y: 9 })],
+        )
+        .unwrap();
+    engine_b
+        .insert(
+            "data",
+            vec![Value::I32(11), Value::custom(Pt { x: 2, y: 2 })],
+        )
+        .unwrap();
+    engine_b.run().unwrap();
+    engine_b.materialize();
+
+    // B's two Pt values are distinct from each other, so same_x should contain only
+    // the trivial reflexive pairs (10,10) and (11,11) — no cross pair between B's two
+    // ids (since B's Pts differ), and critically no pair involving A's ids (0, 1) or
+    // A's shared Pt{1,1}, which would indicate cross-engine intern table
+    // contamination (B reading A's ids back out of a shared-but-mismatched table).
+    let mut b_results: Vec<Vec<Value>> = engine_b
+        .relation("same_x")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    b_results.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(
+        b_results,
+        vec![
+            vec![Value::I32(10), Value::I32(10)],
+            vec![Value::I32(11), Value::I32(11)],
+        ],
+        "B: expected only reflexive same_x pairs for its own distinct Pt values — \
+         cross-engine intern table contamination would show extra/missing pairs"
+    );
+
+    let stats_b = engine_b.jit_stats();
+    assert!(
+        stats_b.jit_engaged(),
+        "expected engine B to actually JIT-compile (sharing A's compiler), but every \
+         stratum fell back to interpretation: {:?}",
+        stats_b.fallback_strata
+    );
+}

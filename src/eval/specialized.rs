@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -20,23 +20,28 @@ use crate::eval::value::{InternTable, Tuple, Value};
 /// General-purpose intern table for arbitrary `Value`s.
 ///
 /// Assigns sequential u32 IDs to distinct values on first pack. Use this for
-/// any column type that is `Hash + Eq` but lacks a built-in compact id (e.g.
-/// custom types). The `filter` predicate gates which `Value` variants are
-/// accepted; non-matching variants return `None` so packed storage can
-/// downgrade gracefully.
-#[allow(dead_code)]
+/// any column type that is `Hash + Eq` but lacks a built-in compact id — in
+/// practice, custom types registered via `Engine::register_type`. `pack` accepts
+/// any `Value::Custom` (matching the loose, downcast-based typing the rest of the
+/// interpreter already uses for custom types — there is no registry-independent
+/// way to check a `Value::Custom`'s concrete Rust type against a registered name
+/// string: `DynValue::type_name()` returns `std::any::type_name::<T>()`, the full
+/// Rust path, not the short name passed to `register_type`); everything else
+/// returns `None` so packed storage can downgrade gracefully. `type_name` is used
+/// only for the process-global registry key (see `custom_intern_table`) and for
+/// `InternTable::type_name`/display — it is not used to gate `pack`.
 pub struct HashInternTable {
-    filter: fn(&Value) -> bool,
+    type_name: String,
     to_id: RwLock<FxHashMap<Value, u32>>,
     to_val: RwLock<Vec<Value>>,
 }
 
-#[allow(dead_code)]
 impl HashInternTable {
-    /// Create a new intern table that accepts values matching `filter`.
-    pub fn new(filter: fn(&Value) -> bool) -> Self {
+    /// Create a new intern table for the custom type registered under `type_name`
+    /// via `Engine::register_type`.
+    pub fn for_type(type_name: impl Into<String>) -> Self {
         Self {
-            filter,
+            type_name: type_name.into(),
             to_id: RwLock::new(FxHashMap::default()),
             to_val: RwLock::new(Vec::new()),
         }
@@ -45,7 +50,7 @@ impl HashInternTable {
 
 impl InternTable for HashInternTable {
     fn pack(&self, val: &Value) -> Option<u32> {
-        if !(self.filter)(val) {
+        if !matches!(val, Value::Custom(_)) {
             return None;
         }
         if let Some(&id) = self.to_id.read().unwrap().get(val) {
@@ -77,6 +82,44 @@ impl InternTable for HashInternTable {
             .try_cmp(&vals[b as usize])
             .unwrap_or(Ordering::Equal)
     }
+
+    fn to_value(&self, id: u32) -> Option<Value> {
+        self.to_val.read().unwrap().get(id as usize).cloned()
+    }
+
+    fn type_name(&self) -> &str {
+        &self.type_name
+    }
+}
+
+/// Process-global registry of `HashInternTable`s, keyed by registered type name.
+///
+/// Mirrors `intern::string_table()`: every `Engine` that registers a type under
+/// the same name shares one intern table instance, so the table's `Arc` address
+/// (baked as an immediate into JIT-compiled code for `jit_cmp_interned`, see
+/// `asm_codegen.rs`) is process-wide stable regardless of which `Engine` triggered
+/// compilation. This is required for `Engine::share_jit_compiler` correctness: a
+/// per-engine table would let one engine's compiled code outlive/mismatch another
+/// engine's table, since the JIT function cache is keyed only on a structural
+/// fingerprint (rule/clause/head shape), not on intern table identity.
+///
+/// Consequence: two engines that `register_type` the same name share one id space
+/// for that type's values, for the lifetime of the process (never freed) — the same
+/// tradeoff the existing global `StringTable` already makes.
+static CUSTOM_INTERN_TABLES: OnceLock<Mutex<FxHashMap<String, Arc<HashInternTable>>>> =
+    OnceLock::new();
+
+/// Get (or create) the process-global `HashInternTable` for a registered custom
+/// type name.
+pub fn custom_intern_table(type_name: &str) -> Arc<HashInternTable> {
+    let registry = CUSTOM_INTERN_TABLES.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let mut g = registry.lock().unwrap();
+    if let Some(table) = g.get(type_name) {
+        return table.clone();
+    }
+    let table = Arc::new(HashInternTable::for_type(type_name));
+    g.insert(type_name.to_string(), table.clone());
+    table
 }
 
 /// Column type tag for packing/unpacking Value <-> u32.
@@ -117,6 +160,11 @@ impl Eq for PackedType {}
 
 impl PackedType {
     /// Try to classify a declared column type name as packable to u32.
+    ///
+    /// Only covers built-in packable types. Registered custom types require
+    /// [`PackedType::from_type_name_with_registry`] (a `TypeRegistry` is needed to
+    /// know which names are registered and to route them to the correctly-keyed
+    /// `HashInternTable`).
     pub fn from_type_name(name: &str) -> Option<Self> {
         match name {
             "i32" => Some(PackedType::I32),
@@ -124,6 +172,25 @@ impl PackedType {
             "String" | "&str" | "str" => Some(PackedType::Interned(intern::string_table())),
             "bool" => Some(PackedType::Bool),
             _ => None,
+        }
+    }
+
+    /// Like [`PackedType::from_type_name`], but also routes a name registered via
+    /// `Engine::register_type` to its process-global `HashInternTable` (see
+    /// `custom_intern_table`). An unregistered, non-built-in name still returns
+    /// `None` — the existing safe fallback (the whole relation downgrades to
+    /// generic storage), unchanged from before this type existed.
+    pub fn from_type_name_with_registry(
+        name: &str,
+        registry: &crate::eval::engine::TypeRegistry,
+    ) -> Option<Self> {
+        if let Some(ty) = Self::from_type_name(name) {
+            return Some(ty);
+        }
+        if registry.constructor(name).is_some() {
+            Some(PackedType::Interned(custom_intern_table(name)))
+        } else {
+            None
         }
     }
 
@@ -140,19 +207,29 @@ impl PackedType {
     }
 
     /// Unpack u32 back to Value.
+    ///
+    /// Prefers `InternTable::to_value` to reconstruct the original `Value` variant
+    /// (e.g. `Value::Custom` for registered types) — see that method's docs for why
+    /// returning a bare `Value::Interned` for custom types is unsound. Falls back to
+    /// `Value::Interned` only when the table doesn't support `to_value` (defensive;
+    /// no such table exists today).
     #[inline]
     pub fn unpack(&self, raw: u32) -> Value {
         match self {
             PackedType::I32 => Value::I32(raw as i32),
             PackedType::U32 => Value::U32(raw),
             PackedType::Bool => Value::Bool(raw != 0),
-            PackedType::Interned(table) => Value::Interned(table.clone(), raw),
+            PackedType::Interned(table) => table
+                .to_value(raw)
+                .unwrap_or_else(|| Value::Interned(table.clone(), raw)),
         }
     }
 }
 
 /// Try to classify all columns as packable. Returns None if any column
-/// is unknown or not u32-representable.
+/// is unknown or not u32-representable. Does not know about registered custom
+/// types — use [`try_packed_col_types_with_registry`] when a `TypeRegistry` is
+/// available.
 pub fn try_packed_col_types(col_types: &[Option<String>]) -> Option<Vec<PackedType>> {
     if col_types.is_empty() {
         return None;
@@ -160,6 +237,24 @@ pub fn try_packed_col_types(col_types: &[Option<String>]) -> Option<Vec<PackedTy
     col_types
         .iter()
         .map(|t| t.as_deref().and_then(PackedType::from_type_name))
+        .collect()
+}
+
+/// Like [`try_packed_col_types`], but also classifies columns declared with a
+/// registered custom type name (see [`PackedType::from_type_name_with_registry`]).
+pub fn try_packed_col_types_with_registry(
+    col_types: &[Option<String>],
+    registry: &crate::eval::engine::TypeRegistry,
+) -> Option<Vec<PackedType>> {
+    if col_types.is_empty() {
+        return None;
+    }
+    col_types
+        .iter()
+        .map(|t| {
+            t.as_deref()
+                .and_then(|n| PackedType::from_type_name_with_registry(n, registry))
+        })
         .collect()
 }
 
