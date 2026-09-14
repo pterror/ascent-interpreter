@@ -297,8 +297,13 @@ impl JitCompiler {
                     }
                 }
                 CBodyItem::Aggregation(a) if allow_not && a.aggregator_name == "not" => {
-                    if a.args.len() > 3 {
-                        return Err("not-clause arity > 3 not supported in asm backend");
+                    // Capped at 5: `emit_not_probes` passes args in registers
+                    // alongside the relation pointer (rdi), and SysV has 6 integer
+                    // argument registers total. Arity 6+ needs stack-passed
+                    // arguments, not implemented — see TODO.md.
+                    if a.args.len() > 5 {
+                        return Err("not-clause arity > 5 not supported by asm backend \
+                             (requires stack-passed arguments beyond the 5 register-passable args)");
                     }
                     for arg in &a.args {
                         if !matches!(arg, CAggArg::Var(_)) {
@@ -424,9 +429,9 @@ impl JitCompiler {
             Ok(asm_stratum) => {
                 let fn_ptr = asm_stratum.fn_ptr;
                 self.asm_buffers.push(asm_stratum);
-                self.stratum_stage4_fn_cache
-                    .insert(cache_key, Some(fn_ptr));
-                self.engagement.insert(cache_key, JitStratumOutcome::Compiled);
+                self.stratum_stage4_fn_cache.insert(cache_key, Some(fn_ptr));
+                self.engagement
+                    .insert(cache_key, JitStratumOutcome::Compiled);
                 Some(fn_ptr)
             }
             Err(reason) => {
@@ -462,8 +467,7 @@ impl JitCompiler {
                 .any(|item| matches!(item, CBodyItem::Aggregation(_)))
         });
         if has_negation_or_agg {
-            self.stratum_stage4_native_fn_cache
-                .insert(cache_key, None);
+            self.stratum_stage4_native_fn_cache.insert(cache_key, None);
             return None;
         }
 
@@ -519,34 +523,45 @@ impl JitCompiler {
                 if std::env::var("ASCENT_DUMP_JIT").is_ok() {
                     eprintln!("asm native backend skipped stratum {stratum_key}: {reason}");
                 }
-                self.stratum_stage4_native_fn_cache
-                    .insert(cache_key, None);
+                self.stratum_stage4_native_fn_cache.insert(cache_key, None);
                 None
             }
         }
     }
 }
 
+/// Is `op` an ordering comparison (Lt/Le/Gt/Ge)?
+#[cfg(all(feature = "specialized", target_arch = "x86_64"))]
+fn is_ordering_binop(op: CBinOp) -> bool {
+    matches!(op, CBinOp::Lt | CBinOp::Le | CBinOp::Gt | CBinOp::Ge)
+}
+
 /// Check whether a CExpr can be compiled by the packed JIT condition emitter.
+///
+/// Literal types accepted: `I32`, `Bool`, `U32` (raw-value immediate), and
+/// `Interned` (raw intern-ID immediate — sound for Eq/Ne since equal IDs mean
+/// equal values, but NOT sound for ordering since intern IDs reflect insertion
+/// order, not semantic order). Ordering against an interned literal is
+/// therefore rejected here rather than routed through a (currently unwired)
+/// literal-operand `jit_cmp_interned` path — see `asm_codegen::check_literal_binop`.
 #[cfg(all(feature = "specialized", target_arch = "x86_64"))]
 fn is_supported_packed_expr(expr: &CExpr) -> bool {
+    use asm_codegen::{is_interned_literal, literal_i32_imm};
     match expr {
         CExpr::Var(_) | CExpr::DerefVar(_) => true,
-        CExpr::Literal(crate::eval::value::Value::I32(_))
-        | CExpr::Literal(crate::eval::value::Value::Bool(_)) => true,
+        CExpr::Literal(v) => literal_i32_imm(v).is_some(),
         CExpr::VarBinVar(op, _, _) => is_supported_packed_binop(*op),
-        CExpr::VarBinLit(op, _, crate::eval::value::Value::I32(_))
-        | CExpr::VarBinLit(op, _, crate::eval::value::Value::Bool(_)) => {
+        CExpr::VarBinLit(op, _, lit) | CExpr::LitBinVar(op, lit, _) => {
             is_supported_packed_binop(*op)
-        }
-        CExpr::LitBinVar(op, crate::eval::value::Value::I32(_), _)
-        | CExpr::LitBinVar(op, crate::eval::value::Value::Bool(_), _) => {
-            is_supported_packed_binop(*op)
+                && literal_i32_imm(lit).is_some()
+                && !(is_ordering_binop(*op)
+                    && matches!(lit, crate::eval::value::Value::Interned(..)))
         }
         CExpr::Binary(op, a, b) => {
             is_supported_packed_binop(*op)
                 && is_supported_packed_expr(a)
                 && is_supported_packed_expr(b)
+                && !(is_ordering_binop(*op) && (is_interned_literal(a) || is_interned_literal(b)))
         }
         CExpr::Unary(op, inner) => {
             matches!(op, CUnOp::Not | CUnOp::Neg | CUnOp::Deref) && is_supported_packed_expr(inner)

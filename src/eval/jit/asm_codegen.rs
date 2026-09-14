@@ -428,12 +428,11 @@ fn emit_tuple_set_probe_scalar(
                     emit_load_var($asm, var_locs, *var_id);
                     dynasm!($asm; mov $tgt, eax);
                 }
-                CClauseArg::Expr(CExpr::Literal(crate::eval::value::Value::I32(n))) => {
-                    dynasm!($asm; mov $tgt, *n);
-                }
-                CClauseArg::Expr(CExpr::Literal(crate::eval::value::Value::Bool(b))) => {
-                    let v = if *b { 1i32 } else { 0i32 };
-                    dynasm!($asm; mov $tgt, v);
+                CClauseArg::Expr(CExpr::Literal(v)) => {
+                    let n = literal_i32_imm(v).ok_or_else(|| {
+                        format!("emit_tuple_set_probe: unsupported literal arg: {v:?}")
+                    })?;
+                    dynasm!($asm; mov $tgt, n);
                 }
                 _ => return Err(format!("emit_tuple_set_probe: unsupported arg type")),
             }
@@ -534,8 +533,7 @@ fn emit_tuple_set_probe(
     for arg in &clause.args {
         match arg {
             CClauseArg::Var(_) => {}
-            CClauseArg::Expr(CExpr::Literal(crate::eval::value::Value::I32(_))) => {}
-            CClauseArg::Expr(CExpr::Literal(crate::eval::value::Value::Bool(_))) => {}
+            CClauseArg::Expr(CExpr::Literal(v)) if literal_i32_imm(v).is_some() => {}
             _ => {
                 return Err(format!(
                     "emit_tuple_set_probe: unsupported arg type: {arg:?}"
@@ -624,8 +622,11 @@ fn emit_native_edb_full_probe(
     // Load primary key → ecx
     match &clause.args[primary_col] {
         CClauseArg::Var(var_id) => emit_load_var_ecx(asm, p.var_locs, *var_id),
-        CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-            dynasm!(asm; mov ecx, *n);
+        CClauseArg::Expr(CExpr::Literal(v)) => {
+            let n = literal_i32_imm(v).ok_or_else(|| {
+                format!("emit_native_edb_full_probe: unsupported primary literal: {v:?}")
+            })?;
+            dynasm!(asm; mov ecx, n);
         }
         _ => return Err("emit_native_edb_full_probe: unsupported primary arg type".to_string()),
     }
@@ -680,8 +681,11 @@ fn emit_native_edb_full_probe(
             emit_load_var(asm, p.var_locs, *var_id);
             dynasm!(asm; mov r10d, eax);
         }
-        CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-            dynasm!(asm; mov r10d, *n);
+        CClauseArg::Expr(CExpr::Literal(v)) => {
+            let n = literal_i32_imm(v).ok_or_else(|| {
+                format!("emit_native_edb_full_probe: unsupported secondary literal: {v:?}")
+            })?;
+            dynasm!(asm; mov r10d, n);
         }
         _ => return Err("emit_native_edb_full_probe: unsupported secondary arg type".to_string()),
     }
@@ -905,8 +909,9 @@ fn emit_merge_scan_exist(
     let scan_clause = &p.clauses[level];
     match &scan_clause.args[mp.scan_primary_col] {
         CClauseArg::Var(var_id) => emit_load_var_ecx(asm, p.var_locs, *var_id),
-        CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-            let n = *n;
+        CClauseArg::Expr(CExpr::Literal(v)) => {
+            let n = literal_i32_imm(v)
+                .ok_or_else(|| format!("emit_merge: unsupported scan key literal: {v:?}"))?;
             dynasm!(asm; mov ecx, n);
         }
         _ => return Err("emit_merge: unsupported scan key arg type".to_string()),
@@ -1062,17 +1067,76 @@ fn emit_merge_scan_exist(
 
 // ─── Expression compilation ───────────────────────────────────────────────
 
+/// Extract the raw 32-bit immediate to use for a literal value in an
+/// equality-context codegen position (bare literal load, clause-arg match,
+/// or Eq/Ne comparand): direct value for `I32`/`Bool`/`U32`, raw intern ID
+/// for `Interned` (sound for Eq/Ne — same ID means same value; NOT sound for
+/// ordering, see `check_literal_binop`). Returns `None` for any other
+/// literal type (unsupported).
+pub(crate) fn literal_i32_imm(v: &Value) -> Option<i32> {
+    match v {
+        Value::I32(n) => Some(*n),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        Value::U32(n) => Some(*n as i32),
+        Value::Interned(_, id) => Some(*id as i32),
+        _ => None,
+    }
+}
+
+/// Is this expression a bare interned-literal leaf? Used to reject ordering
+/// comparisons against an interned literal (raw ID compare is unsound for
+/// Lt/Le/Gt/Ge — intern IDs reflect insertion order, not semantic order).
+pub(crate) fn is_interned_literal(e: &CExpr) -> bool {
+    matches!(e, CExpr::Literal(Value::Interned(..)))
+}
+
+/// Validate a literal used as one operand of a binary op (`VarBinLit`/`LitBinVar`).
+/// Eq/Ne are sound for any supported literal type (raw compare). Ordering
+/// (Lt/Le/Gt/Ge) against an interned literal is rejected — `jit_cmp_interned`
+/// is not wired for the literal-operand case (only var-var / var-var-via-Binary).
+fn check_literal_binop(op: CBinOp, lit: &Value) -> Result<(), String> {
+    if literal_i32_imm(lit).is_none() {
+        return Err(format!("asm: unsupported literal in binop: {lit:?}"));
+    }
+    if matches!(lit, Value::Interned(..))
+        && matches!(op, CBinOp::Lt | CBinOp::Le | CBinOp::Gt | CBinOp::Ge)
+    {
+        return Err(format!(
+            "asm: ordering ({op:?}) on interned literal not supported \
+             (raw ID compare would be unsound; jit_cmp_interned not wired for literal operands)"
+        ));
+    }
+    Ok(())
+}
+
 fn check_expr(expr: &CExpr) -> Result<(), String> {
     match expr {
         CExpr::Var(_) | CExpr::DerefVar(_) => Ok(()),
-        CExpr::Literal(Value::I32(_)) | CExpr::Literal(Value::Bool(_)) => Ok(()),
-        CExpr::VarBinVar(op, _, _) | CExpr::VarBinLit(op, _, _) | CExpr::LitBinVar(op, _, _) => {
-            check_binop(*op)
+        CExpr::Literal(v) => {
+            if literal_i32_imm(v).is_some() {
+                Ok(())
+            } else {
+                Err(format!("asm: unsupported literal: {v:?}"))
+            }
+        }
+        CExpr::VarBinVar(op, _, _) => check_binop(*op),
+        CExpr::VarBinLit(op, _, lit) | CExpr::LitBinVar(op, lit, _) => {
+            check_binop(*op)?;
+            check_literal_binop(*op, lit)
         }
         CExpr::Binary(op, a, b) => {
             check_binop(*op)?;
             check_expr(a)?;
-            check_expr(b)
+            check_expr(b)?;
+            if matches!(op, CBinOp::Lt | CBinOp::Le | CBinOp::Gt | CBinOp::Ge)
+                && (is_interned_literal(a) || is_interned_literal(b))
+            {
+                return Err(format!(
+                    "asm: ordering ({op:?}) on interned literal not supported \
+                     (raw ID compare would be unsound; jit_cmp_interned not wired for literal operands)"
+                ));
+            }
+            Ok(())
         }
         CExpr::Unary(CUnOp::Not | CUnOp::Neg | CUnOp::Deref, i) => check_expr(i),
         _ => Err(format!("asm: unsupported expr: {expr:?}")),
@@ -1155,8 +1219,10 @@ fn emit_expr(
 ) -> Result<(), String> {
     match expr {
         CExpr::Var(id) => emit_load_var(asm, var_locs, *id),
-        CExpr::Literal(Value::I32(n)) => dynasm!(asm; mov eax, *n),
-        CExpr::Literal(Value::Bool(b)) => dynasm!(asm; mov eax, if *b { 1i32 } else { 0i32 }),
+        CExpr::Literal(v) => {
+            let n = literal_i32_imm(v).ok_or_else(|| format!("asm: unsupported literal: {v:?}"))?;
+            dynasm!(asm; mov eax, n);
+        }
         CExpr::VarBinVar(op, a, b) => {
             if let Some((data, vtable)) =
                 find_interned_table_for_ordering(*op, Some(*a), Some(*b), icmp)
@@ -1171,20 +1237,19 @@ fn emit_expr(
             }
         }
         CExpr::VarBinLit(op, a, lit) => {
+            // Eligibility (check_expr/check_literal_binop) already rejected any
+            // unsound ordering-on-interned-literal combination before codegen,
+            // so a raw-immediate compare is always safe to emit here.
             emit_load_var(asm, var_locs, *a);
-            match lit {
-                Value::I32(n) => dynasm!(asm; mov ecx, *n),
-                Value::Bool(b) => dynasm!(asm; mov ecx, if *b { 1i32 } else { 0i32 }),
-                _ => return Err(format!("asm: VarBinLit unsupported literal: {lit:?}")),
-            }
+            let n = literal_i32_imm(lit)
+                .ok_or_else(|| format!("asm: VarBinLit unsupported literal: {lit:?}"))?;
+            dynasm!(asm; mov ecx, n);
             emit_binop(asm, *op)?;
         }
         CExpr::LitBinVar(op, lit, b) => {
-            match lit {
-                Value::I32(n) => dynasm!(asm; mov eax, *n),
-                Value::Bool(bval) => dynasm!(asm; mov eax, if *bval { 1i32 } else { 0i32 }),
-                _ => return Err(format!("asm: LitBinVar unsupported literal: {lit:?}")),
-            }
+            let n = literal_i32_imm(lit)
+                .ok_or_else(|| format!("asm: LitBinVar unsupported literal: {lit:?}"))?;
+            dynasm!(asm; mov eax, n);
             emit_load_var_ecx(asm, var_locs, *b);
             emit_binop(asm, *op)?;
         }
@@ -1265,15 +1330,11 @@ fn emit_bind_cols(
 ) -> Result<(), String> {
     for (col, arg) in clause.args.iter().enumerate() {
         let off = (col as i32) * 4;
-        match arg {
-            CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-                dynasm!(asm; mov edx, [rax + off]; cmp edx, *n; jne =>skip);
-            }
-            CClauseArg::Expr(CExpr::Literal(Value::Bool(b))) => {
-                let v = if *b { 1i32 } else { 0i32 };
-                dynasm!(asm; mov edx, [rax + off]; cmp edx, v; jne =>skip);
-            }
-            _ => {}
+        if let CClauseArg::Expr(CExpr::Literal(v)) = arg {
+            let n = literal_i32_imm(v).ok_or_else(|| {
+                format!("asm: emit_bind_cols: unsupported literal clause arg: {v:?}")
+            })?;
+            dynasm!(asm; mov edx, [rax + off]; cmp edx, n; jne =>skip);
         }
     }
     for &col in &clause.bound_cols {
@@ -1314,12 +1375,11 @@ fn emit_bind_col_value(
                 dynasm!(asm; cmp ecx, eax; jne =>skip);
             }
         }
-        CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-            dynasm!(asm; cmp ecx, *n; jne =>skip);
-        }
-        CClauseArg::Expr(CExpr::Literal(Value::Bool(b))) => {
-            let v = if *b { 1i32 } else { 0i32 };
-            dynasm!(asm; cmp ecx, v; jne =>skip);
+        CClauseArg::Expr(CExpr::Literal(v)) => {
+            let n = literal_i32_imm(v).ok_or_else(|| {
+                format!("asm: col_value: unsupported literal free col arg: {v:?}")
+            })?;
+            dynasm!(asm; cmp ecx, n; jne =>skip);
         }
         _ => {
             return Err(format!(
@@ -1795,7 +1855,8 @@ fn emit_not_probes(
     skip_label: DynamicLabel,
 ) -> Result<(), String> {
     use crate::eval::jit::packed_helpers::{
-        check_not_packed_1, check_not_packed_2, check_not_packed_3,
+        check_not_packed_1, check_not_packed_2, check_not_packed_3, check_not_packed_4,
+        check_not_packed_5,
     };
     for (neg_i, neg) in negations.iter().enumerate() {
         let arity = neg.args.len();
@@ -1809,21 +1870,35 @@ fn emit_not_probes(
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Arity is capped at 5: with `rel` in rdi, arities 1-5 fit exactly in the
+        // remaining SysV integer argument registers (rsi, rdx, rcx, r8, r9).
+        // Arity 6+ would need stack-passed arguments, which this emitter does not
+        // implement — see TODO.md for the structural limitation.
         let check_fn: usize = match arity {
             1 => check_not_packed_1 as usize,
             2 => check_not_packed_2 as usize,
             3 => check_not_packed_3 as usize,
-            _ => return Err(format!("not-clause '{}' arity {arity} > 3", neg.relation)),
+            4 => check_not_packed_4 as usize,
+            5 => check_not_packed_5 as usize,
+            _ => {
+                return Err(format!(
+                    "not-clause '{}' arity {arity} > 5 not supported by asm backend \
+                     (requires stack-passed arguments beyond the 5 register-passable args)",
+                    neg.relation
+                ));
+            }
         };
 
         // Load arg values into argument registers via eax intermediary.
-        // load_rel_rdi! only clobbers rdi, so pre-loading esi/edx/ecx is safe.
+        // load_rel_rdi! only clobbers rdi, so pre-loading esi/edx/ecx/r8d/r9d is safe.
         for (i, &var_id) in var_ids.iter().enumerate() {
             emit_load_var(asm, var_locs, var_id); // → eax
             match i {
                 0 => dynasm!(asm; mov esi, eax),
                 1 => dynasm!(asm; mov edx, eax),
                 2 => dynasm!(asm; mov ecx, eax),
+                3 => dynasm!(asm; mov r8d, eax),
+                4 => dynasm!(asm; mov r9d, eax),
                 _ => unreachable!(),
             }
         }
@@ -2513,10 +2588,9 @@ fn emit_clause_level(
             CClauseArg::Var(var_id) => {
                 emit_load_var_ecx(asm, p.var_locs, *var_id);
             }
-            CClauseArg::Expr(CExpr::Literal(Value::I32(n))) => {
-                dynasm!(asm; mov ecx, *n);
-            }
             CClauseArg::Expr(expr) => {
+                // Bare literals (I32/Bool/U32/Interned) and general expressions both
+                // go through emit_expr, which handles the literal-immediate cases directly.
                 emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
                 dynasm!(asm; mov ecx, eax);
             }
@@ -3207,19 +3281,31 @@ fn codegen_stratum_asm_inner(
             check_expr(cond)?;
         }
         for clause in *clauses {
+            for arg in &clause.args {
+                if let CClauseArg::Expr(e) = arg {
+                    check_expr(e)?;
+                }
+            }
             for cond in &clause.conditions {
                 if let CCondition::If(e) = cond {
                     check_expr(e)?;
                 }
             }
         }
-        // clause0 must have no bound cols (full scan)
-        if let Some(c0) = clauses.first()
-            && !c0.bound_cols.is_empty()
-        {
-            return Err(format!(
-                "asm: rule {ri} clause0 has bound_cols; unsupported"
-            ));
+        // clause0 is a full scan: it has no *variable*-bound cols (nothing can be
+        // bound yet — clause0 is the first body item). A *literal*-bound col (e.g.
+        // `edge(0, y)`) is fine: emit_bind_cols's dedicated literal-match loop
+        // (checked independently of bound_cols) filters it during the full scan.
+        // Defensively reject a Var-bound col at clause0 — that would indicate a
+        // structural assumption above (nothing defined before clause0) was violated.
+        if let Some(c0) = clauses.first() {
+            for &col in &c0.bound_cols {
+                if matches!(c0.args[col], CClauseArg::Var(_)) {
+                    return Err(format!(
+                        "asm: rule {ri} clause0 has a variable-bound col; unsupported"
+                    ));
+                }
+            }
         }
         // clauses 1..N must have at least one bound col for index probe
         for (ci, c) in clauses.iter().enumerate().skip(1) {

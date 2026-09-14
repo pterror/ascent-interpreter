@@ -1012,6 +1012,148 @@ fn test_packed_jit_negation_2tuple() {
 
 #[cfg(feature = "specialized")]
 #[test]
+fn test_packed_jit_negation_arity5() {
+    // Negation arity 5 — beyond the old asm-backend cap of 3. Arity 1-5 fits
+    // exactly in SysV integer argument registers alongside the relation
+    // pointer (rdi + rsi/rdx/rcx/r8/r9), so this is expected to JIT-compile.
+    // `filtered5(...)` = quintuple(...) that is not in `excluded5`.
+    assert_packed_jit_equivalence(
+        r#"
+            relation quintuple(i32, i32, i32, i32, i32);
+            relation excluded5(i32, i32, i32, i32, i32);
+            relation filtered5(i32, i32, i32, i32, i32);
+            filtered5(a, b, c, d, e) <-- quintuple(a, b, c, d, e), !excluded5(a, b, c, d, e);
+        "#,
+        &[
+            (
+                "quintuple",
+                vec![
+                    vec![
+                        Value::I32(1),
+                        Value::I32(2),
+                        Value::I32(3),
+                        Value::I32(4),
+                        Value::I32(5),
+                    ],
+                    vec![
+                        Value::I32(6),
+                        Value::I32(7),
+                        Value::I32(8),
+                        Value::I32(9),
+                        Value::I32(10),
+                    ],
+                ],
+            ),
+            (
+                "excluded5",
+                vec![vec![
+                    Value::I32(1),
+                    Value::I32(2),
+                    Value::I32(3),
+                    Value::I32(4),
+                    Value::I32(5),
+                ]],
+            ),
+        ],
+        "filtered5",
+    );
+}
+
+#[cfg(feature = "specialized")]
+#[test]
+fn test_packed_jit_negation_arity6_documented_limitation() {
+    // Negation arity 6 exceeds the asm backend's register-passing capacity
+    // (rel + 6 values = 7 args > 6 SysV integer argument registers) and is
+    // not supported. This locks in the *documented* fallback behavior: the
+    // program must still run correctly via interpreter fallback (never panic
+    // or miscompile), and the fallback reason must name the actual
+    // structural cause rather than a generic failure.
+    let ast: AscentProgram = syn::parse_str(
+        r#"
+            relation sextuple(i32, i32, i32, i32, i32, i32);
+            relation excluded6(i32, i32, i32, i32, i32, i32);
+            relation filtered6(i32, i32, i32, i32, i32, i32);
+            filtered6(a, b, c, d, e, f) <-- sextuple(a, b, c, d, e, f), !excluded6(a, b, c, d, e, f);
+        "#,
+    )
+    .expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+    let mut engine = Engine::new(program);
+    engine.enable_jit().expect("JIT init should succeed");
+    engine.insert(
+        "sextuple",
+        vec![
+            Value::I32(1),
+            Value::I32(2),
+            Value::I32(3),
+            Value::I32(4),
+            Value::I32(5),
+            Value::I32(6),
+        ],
+    );
+    engine.run();
+
+    let results: Vec<Vec<Value>> = engine
+        .relation("filtered6")
+        .unwrap()
+        .iter()
+        .map(|t| t.to_vec())
+        .collect();
+    assert_eq!(
+        results,
+        vec![vec![
+            Value::I32(1),
+            Value::I32(2),
+            Value::I32(3),
+            Value::I32(4),
+            Value::I32(5),
+            Value::I32(6),
+        ]],
+        "interpreter fallback must still produce correct results for arity-6 negation"
+    );
+
+    let stats = engine.jit_stats();
+    assert!(
+        !stats.jit_engaged(),
+        "arity-6 negation is expected to fall back to interpretation (not yet supported)"
+    );
+    assert!(
+        stats
+            .fallback_strata
+            .iter()
+            .any(|(_, reason)| reason.contains("arity") && reason.contains('5')),
+        "fallback reason should name the arity-5 register-passing cap, got: {:?}",
+        stats.fallback_strata
+    );
+}
+
+#[cfg(feature = "specialized")]
+#[test]
+fn test_packed_jit_string_literal_clause_arg() {
+    // A clause arg matched against a string literal (interned Value, not I32/Bool)
+    // must both JIT-engage (via literal_i32_imm's raw-intern-ID equality compare)
+    // and produce correct results — the pattern used by e.g. `if kind == "function"`
+    // style equality checks on string columns.
+    assert_packed_jit_equivalence(
+        r#"
+            relation item(String, i32);
+            relation matched(i32);
+            matched(y) <-- item("target", y);
+        "#,
+        &[(
+            "item",
+            vec![
+                vec![Value::string("target"), Value::I32(10)],
+                vec![Value::string("other"), Value::I32(20)],
+                vec![Value::string("target"), Value::I32(30)],
+            ],
+        )],
+        "matched",
+    );
+}
+
+#[cfg(feature = "specialized")]
+#[test]
 fn test_packed_jit_agg_count() {
     // Pure count() aggregation: count all tuples in `data`.
     assert_packed_jit_equivalence(

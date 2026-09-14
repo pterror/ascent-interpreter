@@ -1070,10 +1070,7 @@ impl Engine {
 
         // Fingerprint used for pool keying: ensures pooled runtimes are only reused for
         // structurally identical strata (same rule count, head arities, relation names).
-        let pool_key = (
-            stratum_key,
-            crate::eval::jit::stratum_fingerprint(rules),
-        );
+        let pool_key = (stratum_key, crate::eval::jit::stratum_fingerprint(rules));
 
         // Step 2: build or repopulate the runtime context if not yet cached.
         if !self.stratum_stage4_cache.contains_key(&stratum_key) {

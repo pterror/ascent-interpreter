@@ -194,6 +194,49 @@ pub unsafe extern "C" fn check_not_packed_3(
     !rel.contains_packed_raw(&[v0, v1, v2]) as u8
 }
 
+/// Returns 1 if `rel` does NOT contain the 4-tuple `(v0, v1, v2, v3)`, 0 if it does.
+///
+/// Arity 4 is the last arity that fits entirely in SysV integer argument
+/// registers alongside `rel` (rdi, rsi, rdx, rcx, r8 — 5 of the 6 available).
+///
+/// # Safety
+/// `rel` must point to a valid PackedStorage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn check_not_packed_4(
+    rel: *const PackedStorage,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+) -> u8 {
+    let rel = unsafe { &*rel };
+    !rel.contains_packed_raw(&[v0, v1, v2, v3]) as u8
+}
+
+/// Returns 1 if `rel` does NOT contain the 5-tuple `(v0, v1, v2, v3, v4)`, 0 if it does.
+///
+/// Arity 5 is the largest arity supported by the asm backend's negation probe:
+/// with `rel` in rdi, the five values exactly fill the remaining SysV integer
+/// argument registers (rsi, rdx, rcx, r8, r9). Arity 6+ would need
+/// stack-passed arguments, which `emit_not_probes` does not currently emit —
+/// see the `arity > 5` rejection in `emit_not_probes` and
+/// `packed_eligible_reason_inner` in `mod.rs`, and TODO.md.
+///
+/// # Safety
+/// `rel` must point to a valid PackedStorage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn check_not_packed_5(
+    rel: *const PackedStorage,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    v4: u32,
+) -> u8 {
+    let rel = unsafe { &*rel };
+    !rel.contains_packed_raw(&[v0, v1, v2, v3, v4]) as u8
+}
+
 // ─── Aggregation helpers ──────────────────────────────────────────────────
 
 /// Sentinel returned by sum/min/max helpers when the relation is empty.
