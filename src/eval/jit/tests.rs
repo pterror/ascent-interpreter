@@ -35,6 +35,22 @@ fn assert_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_
         }
     }
     engine_jit.run();
+
+    // Assert the JIT actually engaged for this program: at least one stratum
+    // must have compiled to native code. Without this, a JIT-ineligible program
+    // silently falls back to interpretation for every stratum and this test
+    // compares the interpreter against itself, proving nothing about the JIT.
+    #[cfg(feature = "specialized")]
+    {
+        let stats = engine_jit.jit_stats();
+        assert!(
+            stats.jit_engaged(),
+            "expected at least one stratum to JIT-compile for relation '{query_rel}', \
+             but every stratum fell back to interpretation: {:?}",
+            stats.fallback_strata
+        );
+    }
+
     engine_jit.materialize();
     let mut jit_results: Vec<Vec<Value>> = engine_jit
         .relation(query_rel)
@@ -50,10 +66,41 @@ fn assert_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_
     );
 }
 
-/// Run a program with JIT+specialized enabled, assert same results as interpreter.
+/// Run a program with JIT+specialized enabled, assert same results as interpreter
+/// AND that the relations under test actually landed in `Packed` storage — i.e.
+/// that the packed-storage JIT path (not just "JIT enabled, but everything fell
+/// back to Generic/interpreted") was actually exercised.
 #[cfg(feature = "specialized")]
 fn assert_packed_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_rel: &str) {
     assert_jit_equivalence(input, facts, query_rel);
+
+    let ast: AscentProgram = syn::parse_str(input).expect("parse");
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+    let mut engine = Engine::new(program);
+    engine.enable_jit().expect("JIT init should succeed");
+    for (rel, tuples) in facts {
+        for tuple in tuples {
+            engine.insert(rel, tuple.clone());
+        }
+    }
+    engine.run();
+    engine.materialize();
+
+    for (rel, _) in facts {
+        let is_packed = engine.relation(rel).map(|r| r.is_packed()).unwrap_or(false);
+        assert!(
+            is_packed,
+            "relation '{rel}' expected Packed storage for a packed-JIT test, but got Generic"
+        );
+    }
+    let query_packed = engine
+        .relation(query_rel)
+        .map(|r| r.is_packed())
+        .unwrap_or(false);
+    assert!(
+        query_packed,
+        "query relation '{query_rel}' expected Packed storage for a packed-JIT test, but got Generic"
+    );
 }
 
 #[test]

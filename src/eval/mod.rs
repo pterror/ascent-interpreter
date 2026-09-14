@@ -53,6 +53,8 @@ pub mod value;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub use engine::SharedJitCompiler;
+#[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+pub use jit::JitEngagementStats;
 pub use engine::{Engine, TypeRegistry, ValueDestructor};
 pub use error::EvalError;
 pub use relation::{Relation, SourceId};

@@ -410,6 +410,25 @@ impl Engine {
         Ok(())
     }
 
+    /// Return JIT engagement stats: how many strata actually compiled to JIT vs.
+    /// fell back to interpretation (with rejection reasons).
+    ///
+    /// Returns `JitEngagementStats::default()` (zero compiled, no fallbacks recorded)
+    /// if `enable_jit()` has not been called or no stratum has been evaluated yet.
+    /// Use `.jit_engaged()` to check whether the JIT actually engaged at all —
+    /// comparing interpreted vs. JIT output alone does not prove this, since an
+    /// entirely-ineligible program silently compares the interpreter against itself.
+    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    pub fn jit_stats(&self) -> crate::eval::jit::JitEngagementStats {
+        match self.jit.as_ref() {
+            Some(jit_cell) => jit_cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .engagement_stats(),
+            None => crate::eval::jit::JitEngagementStats::default(),
+        }
+    }
+
     /// Return a shared handle to the compiled JIT state.
     /// Multiple engines can share one handle to avoid recompilation.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1098,7 +1117,16 @@ impl Engine {
                 // Pool miss or non-repopulatable (native path): build fresh.
                 match self.build_stratum_stage4_runtime(rules, native_fn_available, pool_key) {
                     Some(r) => r,
-                    None => return false,
+                    None => {
+                        if let Some(jit_cell) = self.jit.as_ref() {
+                            let mut jit = jit_cell.lock().unwrap_or_else(|e| e.into_inner());
+                            jit.record_stratum_fallback(
+                                pool_key,
+                                "stage4 runtime construction failed (e.g. clause relation not in Packed storage)",
+                            );
+                        }
+                        return false;
+                    }
                 }
             };
             self.stratum_stage4_cache.insert(stratum_key, runtime);

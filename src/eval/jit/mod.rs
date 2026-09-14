@@ -73,6 +73,45 @@ pub struct JitCompiler {
     /// Engine::new() calls in hot-bench iterations that reuse a compiled JitCompiler.
     #[cfg(all(feature = "jit-asm", feature = "specialized", target_arch = "x86_64"))]
     pub(crate) edb_native_total_cache: FxHashMap<String, (usize, u64, Box<storage::JitRelData>)>,
+    /// Per-stratum JIT engagement outcome (compiled vs. fell back, with reason).
+    ///
+    /// Keyed the same way as `stratum_stage4_fn_cache` (`(stratum_key, fingerprint)`).
+    /// This exists so callers (notably tests) can assert that a program actually
+    /// exercised the JIT path instead of silently comparing the interpreter against
+    /// itself — see `Engine::jit_stats()`.
+    pub(crate) engagement: FxHashMap<(usize, u64), JitStratumOutcome>,
+}
+
+/// Outcome of attempting to JIT-compile one stratum.
+#[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+#[derive(Debug, Clone)]
+pub enum JitStratumOutcome {
+    /// The stratum was successfully compiled to native code.
+    Compiled,
+    /// The stratum fell back to interpreted evaluation, with the rejection reason.
+    Fallback(String),
+}
+
+/// Aggregate JIT engagement stats, exposed via `Engine::jit_stats()`.
+///
+/// This answers "did the JIT actually engage?" — as opposed to just comparing
+/// outputs, which passes trivially when every stratum silently falls back to
+/// interpretation (interpreter compared against itself).
+#[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+#[derive(Debug, Clone, Default)]
+pub struct JitEngagementStats {
+    /// Number of distinct strata that compiled to JIT.
+    pub compiled_strata: usize,
+    /// Strata that fell back to interpretation: `(stratum_key, rejection reason)`.
+    pub fallback_strata: Vec<(usize, String)>,
+}
+
+#[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+impl JitEngagementStats {
+    /// True if at least one stratum was actually JIT-compiled.
+    pub fn jit_engaged(&self) -> bool {
+        self.compiled_strata > 0
+    }
 }
 
 // Safety: JitCompiler is only accessed from one thread at a time (guarded by Mutex).
@@ -129,7 +168,40 @@ impl JitCompiler {
             stratum_runtime_pool: FxHashMap::default(),
             #[cfg(all(feature = "jit-asm", feature = "specialized", target_arch = "x86_64"))]
             edb_native_total_cache: FxHashMap::default(),
+            engagement: FxHashMap::default(),
         })
+    }
+
+    /// Snapshot of JIT engagement across all strata compiled (or attempted) so far
+    /// by this compiler instance.
+    pub fn engagement_stats(&self) -> JitEngagementStats {
+        let mut compiled_strata = 0;
+        let mut fallback_strata = Vec::new();
+        for (&(stratum_key, _fingerprint), outcome) in &self.engagement {
+            match outcome {
+                JitStratumOutcome::Compiled => compiled_strata += 1,
+                JitStratumOutcome::Fallback(reason) => {
+                    fallback_strata.push((stratum_key, reason.clone()));
+                }
+            }
+        }
+        JitEngagementStats {
+            compiled_strata,
+            fallback_strata,
+        }
+    }
+
+    /// Record that a stratum failed to engage the JIT after already reaching a
+    /// later stage (e.g. runtime construction failed after compilation succeeded).
+    /// Used for post-compile failure paths that occur outside
+    /// `compile_stratum_stage4`/`compile_stratum_stage4_native`.
+    pub(crate) fn record_stratum_fallback(
+        &mut self,
+        cache_key: (usize, u64),
+        reason: impl Into<String>,
+    ) {
+        self.engagement
+            .insert(cache_key, JitStratumOutcome::Fallback(reason.into()));
     }
 
     /// Eligibility check for Stage 4 asm path.
@@ -268,6 +340,8 @@ impl JitCompiler {
                         "JIT: stratum {stratum_key} rule {i} not eligible for stage4: {reason}"
                     );
                 }
+                self.engagement
+                    .insert(cache_key, JitStratumOutcome::Fallback(reason.to_string()));
                 self.stratum_stage4_fn_cache.insert(cache_key, None);
                 return None;
             }
@@ -352,12 +426,15 @@ impl JitCompiler {
                 self.asm_buffers.push(asm_stratum);
                 self.stratum_stage4_fn_cache
                     .insert(cache_key, Some(fn_ptr));
+                self.engagement.insert(cache_key, JitStratumOutcome::Compiled);
                 Some(fn_ptr)
             }
             Err(reason) => {
                 if std::env::var("ASCENT_DUMP_JIT").is_ok() {
                     eprintln!("asm backend skipped stratum {stratum_key}: {reason}");
                 }
+                self.engagement
+                    .insert(cache_key, JitStratumOutcome::Fallback(reason.clone()));
                 self.stratum_stage4_fn_cache.insert(cache_key, None);
                 None
             }
