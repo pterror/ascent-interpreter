@@ -1,8 +1,17 @@
 //! String interning via a global, thread-safe `StringTable`.
 //!
 //! `Value::Interned(Arc<dyn InternTable>, u32)` is the universal representation
-//! for interned values. Strings use this module's `StringTable`; other types
-//! use `specialized::HashInternTable`.
+//! for interned values. Strings use this module's `StringTable`.
+//!
+//! `specialized::HashInternTable` also implements `InternTable` and is intended
+//! to extend interning to arbitrary `Hash + Eq` Rust types, but it is **not
+//! wired up**: it has no call sites (`HashInternTable::new` is never
+//! constructed anywhere in the repo), `PackedType::from_type_name` does not
+//! route custom type names to it, and `Engine::register_type` only registers
+//! constructor/destructor closures for the generic `Value::Custom` path — it
+//! never touches `PackedType`/`PackedStorage`. Custom Rust types registered
+//! via `TypeRegistry` do not currently participate in `PackedStorage`/JIT
+//! packed evaluation. See TODO.md.
 //!
 //! The global `StringTable` is shared across all threads. A single `Mutex`
 //! guards both the `to_id` map and `to_val` vector together so that

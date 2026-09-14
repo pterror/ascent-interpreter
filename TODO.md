@@ -98,7 +98,8 @@ Steps 1–2 are representation changes. Step 3 is the highest-value item for LSP
    - **Attempted first**: trampoline JIT (extern "C" helpers for all Value ops) — ~0% speedup, wrong approach (kept for non-packed fallback)
    - **Correct approach implemented**: typed loads from u32 flat buffer, icmp comparisons, no Value enum in inner loop
 
-7. [x] Intern arbitrary `Hash + Eq` types to extend PackedStorage beyond the current (i32, u32, bool, String) set. `PackedType::Interned(Rc<dyn InternTable>)` — strings via `StringTable` (thread-local, zero-copy), custom types via `HashInternTable`. Eliminated `Value::String(SymbolId)` entirely; all interned values are `Value::Interned(Rc<dyn InternTable>, u32)`. Value size held at 32 bytes.
+7. [x] Intern strings to extend PackedStorage beyond the current (i32, u32, bool) set. `PackedType::Interned(Arc<dyn InternTable>)` — strings via `StringTable` (thread-local, zero-copy). Eliminated `Value::String(SymbolId)` entirely; all interned values are `Value::Interned(Arc<dyn InternTable>, u32)`. Value size held at 32 bytes.
+   - [ ] Custom types via `HashInternTable` — **not done**. `HashInternTable` is defined (`src/eval/specialized.rs`) and implements `InternTable`, but it has zero call sites (`HashInternTable::new` is never constructed anywhere in the repo's history). `PackedType::from_type_name` only routes `"i32"`/`"u32"`/`"String"`/`"&str"`/`"str"`/`"bool"` to a `PackedType`; any other type name falls to `_ => None`. `Engine::register_type` (`src/eval/engine.rs`) only inserts constructor/destructor closures into `TypeRegistry` for the generic `Value::Custom` path — it never touches `PackedType` or `HashInternTable`. So custom Rust types do not participate in `PackedStorage`/JIT packed evaluation.
 
 ### Full-program stratum JIT (next major perf initiative)
 
