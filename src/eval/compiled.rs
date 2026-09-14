@@ -13,6 +13,7 @@ use rustc_hash::FxHashSet;
 
 use crate::eval::bytecode::{BytecodeProgram, eval_bytecode, try_compile_to_bytecode};
 use crate::eval::engine::{Bindings, TypeRegistry, VarId, VarInterner};
+use crate::eval::error::EvalError;
 use crate::eval::expr::{eval_expr, eval_expr_with_registry};
 use crate::eval::value::Value;
 
@@ -811,93 +812,144 @@ fn resolve_aggregator_name(expr: &IrExpr) -> String {
 
 // ─── Evaluation ─────────────────────────────────────────────────────
 
+/// Unwrap a `Result<Option<Value>, EvalError>` sub-evaluation.
+///
+/// See `crate::eval::expr`'s identical macro for the rationale: propagate a
+/// genuine "can't evaluate this shape at all" error, but bail the *caller*
+/// out with `Ok(None)` when the sub-expression legitimately produced no
+/// value (undefined variable, type mismatch on a supported op, etc.).
+macro_rules! try_val {
+    ($e:expr) => {
+        match $e? {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+    };
+}
+
+/// Evaluate a list of `CExpr`s to `Value`s, short-circuiting on the first
+/// `Ok(None)` (whole list produces no value) or propagating the first error.
+fn eval_cexpr_list(
+    exprs: &[CExpr],
+    bindings: &Bindings,
+    registry: Option<&TypeRegistry>,
+    interner: &VarInterner,
+) -> Result<Option<Vec<Value>>, EvalError> {
+    let mut vals = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        match eval_cexpr(e, bindings, registry, interner)? {
+            Some(v) => vals.push(v),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(vals))
+}
+
 /// Evaluate a pre-compiled expression.
+///
+/// Returns `Ok(None)` when the expression legitimately produces no value
+/// (undefined variable, type mismatch on a supported operation, etc.) —
+/// callers should still treat this as "filter/drop", same as the historical
+/// `Option`-returning behavior. Returns
+/// `Err(EvalError::UnsupportedExpression)` when the expression is a shape
+/// this evaluator has no code path for at all (an unregistered method, or a
+/// `syn::Expr` shape the tree-walking fallback doesn't handle), so callers
+/// can distinguish "evaluated to a falsy/absent value" from "could not
+/// evaluate this expression".
 pub(crate) fn eval_cexpr(
     expr: &CExpr,
     bindings: &Bindings,
     registry: Option<&TypeRegistry>,
     interner: &VarInterner,
-) -> Option<Value> {
+) -> Result<Option<Value>, EvalError> {
     match expr {
-        CExpr::Literal(val) => Some(val.clone()),
-        CExpr::Var(var_id) | CExpr::DerefVar(var_id) => bindings.get(var_id).cloned(),
+        CExpr::Literal(val) => Ok(Some(val.clone())),
+        CExpr::Var(var_id) | CExpr::DerefVar(var_id) => Ok(bindings.get(var_id).cloned()),
         // Specialized fast paths: binary ops on vars/literals without recursion
         CExpr::VarBinVar(op, a, b) => {
-            let l = bindings.get(a)?;
-            let r = bindings.get(b)?;
-            eval_binary_op(*op, l, r)
+            let Some(l) = bindings.get(a) else {
+                return Ok(None);
+            };
+            let Some(r) = bindings.get(b) else {
+                return Ok(None);
+            };
+            Ok(eval_binary_op(*op, l, r))
         }
         CExpr::VarBinLit(op, a, v) => {
-            let l = bindings.get(a)?;
-            eval_binary_op(*op, l, v)
+            let Some(l) = bindings.get(a) else {
+                return Ok(None);
+            };
+            Ok(eval_binary_op(*op, l, v))
         }
         CExpr::LitBinVar(op, v, b) => {
-            let r = bindings.get(b)?;
-            eval_binary_op(*op, v, r)
+            let Some(r) = bindings.get(b) else {
+                return Ok(None);
+            };
+            Ok(eval_binary_op(*op, v, r))
         }
         CExpr::Binary(op, left, right) => {
             // Short-circuit for logical operators
             if matches!(op, CBinOp::And | CBinOp::Or) {
-                let l = eval_cexpr(left, bindings, registry, interner)?;
+                let l = try_val!(eval_cexpr(left, bindings, registry, interner));
                 return match op {
                     CBinOp::And => {
-                        if !l.as_bool()? {
-                            Some(Value::Bool(false))
+                        let Some(l_bool) = l.as_bool() else {
+                            return Ok(None);
+                        };
+                        if !l_bool {
+                            Ok(Some(Value::Bool(false)))
                         } else {
-                            let r = eval_cexpr(right, bindings, registry, interner)?;
-                            Some(Value::Bool(r.as_bool()?))
+                            let r = try_val!(eval_cexpr(right, bindings, registry, interner));
+                            Ok(r.as_bool().map(Value::Bool))
                         }
                     }
                     CBinOp::Or => {
-                        if l.as_bool()? {
-                            Some(Value::Bool(true))
+                        let Some(l_bool) = l.as_bool() else {
+                            return Ok(None);
+                        };
+                        if l_bool {
+                            Ok(Some(Value::Bool(true)))
                         } else {
-                            let r = eval_cexpr(right, bindings, registry, interner)?;
-                            Some(Value::Bool(r.as_bool()?))
+                            let r = try_val!(eval_cexpr(right, bindings, registry, interner));
+                            Ok(r.as_bool().map(Value::Bool))
                         }
                     }
                     _ => unreachable!(),
                 };
             }
-            let l = eval_cexpr(left, bindings, registry, interner)?;
-            let r = eval_cexpr(right, bindings, registry, interner)?;
-            eval_binary_op(*op, &l, &r)
+            let l = try_val!(eval_cexpr(left, bindings, registry, interner));
+            let r = try_val!(eval_cexpr(right, bindings, registry, interner));
+            Ok(eval_binary_op(*op, &l, &r))
         }
         CExpr::Unary(op, inner) => {
-            let v = eval_cexpr(inner, bindings, registry, interner)?;
-            match op {
+            let v = try_val!(eval_cexpr(inner, bindings, registry, interner));
+            Ok(match op {
                 CUnOp::Neg => v.neg(),
                 CUnOp::Not => v.not(),
                 CUnOp::Deref => Some(v), // identity in Datalog context
-            }
+            })
         }
         CExpr::Range {
             start,
             end,
             inclusive,
         } => {
-            let s = eval_cexpr(start, bindings, registry, interner)?;
-            let e = eval_cexpr(end, bindings, registry, interner)?;
-            Some(Value::Range {
+            let s = try_val!(eval_cexpr(start, bindings, registry, interner));
+            let e = try_val!(eval_cexpr(end, bindings, registry, interner));
+            Ok(Some(Value::Range {
                 start: Box::new(s),
                 end: Box::new(e),
                 inclusive: *inclusive,
-            })
+            }))
         }
         CExpr::Tuple(exprs) => {
-            let vals: Option<Vec<Value>> = exprs
-                .iter()
-                .map(|e| eval_cexpr(e, bindings, registry, interner))
-                .collect();
-            vals.map(Value::tuple)
+            Ok(eval_cexpr_list(exprs, bindings, registry, interner)?.map(Value::tuple))
         }
         CExpr::Call(name, args) => {
-            let vals: Option<Vec<Value>> = args
-                .iter()
-                .map(|a| eval_cexpr(a, bindings, registry, interner))
-                .collect();
-            let vals = vals?;
-            match name.as_str() {
+            let Some(vals) = eval_cexpr_list(args, bindings, registry, interner)? else {
+                return Ok(None);
+            };
+            Ok(match name.as_str() {
                 "Some" => vals
                     .into_iter()
                     .next()
@@ -905,49 +957,81 @@ pub(crate) fn eval_cexpr(
                 "None" => Some(Value::Option(None)),
                 "Dual" => vals.into_iter().next().map(|v| Value::Dual(Box::new(v))),
                 _ => registry.and_then(|r| r.constructor(name).and_then(|ctor| ctor(&vals))),
-            }
+            })
         }
         CExpr::MethodCall(receiver, method, args) => {
-            let recv = eval_cexpr(receiver, bindings, registry, interner)?;
-            let _arg_vals: Option<Vec<Value>> = args
-                .iter()
-                .map(|a| eval_cexpr(a, bindings, registry, interner))
-                .collect();
-            match method.as_str() {
-                "abs" => recv.abs(),
-                "clone" => Some(recv),
-                _ => None,
-            }
+            let recv = try_val!(eval_cexpr(receiver, bindings, registry, interner));
+            let Some(arg_vals) = eval_cexpr_list(args, bindings, registry, interner)? else {
+                return Ok(None);
+            };
+            eval_method_call_compiled(&recv, method, &arg_vals, registry)
         }
         CExpr::Cast(inner, target) => {
-            let v = eval_cexpr(inner, bindings, registry, interner)?;
-            v.cast_to(target)
+            let v = try_val!(eval_cexpr(inner, bindings, registry, interner));
+            Ok(v.cast_to(target))
         }
         CExpr::Array(exprs) => {
-            let vals: Option<Vec<Value>> = exprs
-                .iter()
-                .map(|e| eval_cexpr(e, bindings, registry, interner))
-                .collect();
-            vals.map(Value::tuple)
+            Ok(eval_cexpr_list(exprs, bindings, registry, interner)?.map(Value::tuple))
         }
-        CExpr::Bytecode(bc) => eval_bytecode(bc, bindings),
+        CExpr::Bytecode(bc) => Ok(eval_bytecode(bc, bindings)),
         CExpr::Dynamic(expr) => match registry {
             Some(reg) => eval_expr_with_registry(expr, bindings, reg, interner),
             None => eval_expr(expr, bindings, interner),
         },
         #[cfg(feature = "field-access")]
         CExpr::Field(base, name) => {
-            let base = eval_cexpr(base, bindings, registry, interner)?;
+            let base = try_val!(eval_cexpr(base, bindings, registry, interner));
             eval_field_access(&base, name)
         }
         #[cfg(feature = "field-access")]
         CExpr::Index(base, index) => {
-            let base = eval_cexpr(base, bindings, registry, interner)?;
-            let index = eval_cexpr(index, bindings, registry, interner)?;
-            let idx = index.as_i64()?;
-            let idx: usize = idx.try_into().ok()?;
-            eval_index_access(&base, idx)
+            let base = try_val!(eval_cexpr(base, bindings, registry, interner));
+            let index = try_val!(eval_cexpr(index, bindings, registry, interner));
+            let Some(idx) = index.as_i64() else {
+                return Ok(None);
+            };
+            let Ok(idx): Result<usize, _> = idx.try_into() else {
+                return Ok(None);
+            };
+            Ok(eval_index_access(&base, idx))
         }
+    }
+}
+
+/// Dispatch a compiled method call to the shared method registry (with the
+/// `method-registry` feature) or the original hardcoded 3-method match
+/// (without it — unchanged behavior, including `eq` being unhandled here
+/// and args being evaluated-then-discarded is what this feature fixes).
+#[cfg(feature = "method-registry")]
+fn eval_method_call_compiled(
+    recv: &Value,
+    method: &str,
+    args: &[Value],
+    registry: Option<&TypeRegistry>,
+) -> Result<Option<Value>, EvalError> {
+    let reg = registry.unwrap_or_else(|| crate::eval::engine::default_type_registry());
+    match reg.lookup_method(recv.type_name(), method) {
+        Some(f) => Ok(f(recv, args)),
+        None => Err(EvalError::UnsupportedExpression(format!(
+            "method `{method}` is not registered for receiver type `{}`",
+            recv.type_name()
+        ))),
+    }
+}
+
+#[cfg(not(feature = "method-registry"))]
+fn eval_method_call_compiled(
+    recv: &Value,
+    method: &str,
+    _args: &[Value],
+    _registry: Option<&TypeRegistry>,
+) -> Result<Option<Value>, EvalError> {
+    match method {
+        "abs" => Ok(recv.abs()),
+        "clone" => Ok(Some(recv.clone())),
+        _ => Err(EvalError::UnsupportedExpression(format!(
+            "method `{method}` is not supported"
+        ))),
     }
 }
 
@@ -955,12 +1039,15 @@ pub(crate) fn eval_cexpr(
 ///
 /// Only numeric tuple-index access on `Value::Tuple` is currently
 /// representable — there is no struct-like `Value` variant with named
-/// fields, so named-field access (`x.foo`) returns `None`. See TODO.md.
+/// fields, so named-field access (`x.foo`) is a genuinely unsupported
+/// expression shape. See TODO.md.
 #[cfg(feature = "field-access")]
-fn eval_field_access(base: &Value, name: &str) -> Option<Value> {
+fn eval_field_access(base: &Value, name: &str) -> Result<Option<Value>, EvalError> {
     match name.parse::<usize>() {
-        Ok(idx) => eval_index_access(base, idx),
-        Err(_) => None, // named-field access: no representable Value target
+        Ok(idx) => Ok(eval_index_access(base, idx)),
+        Err(_) => Err(EvalError::UnsupportedExpression(format!(
+            "named-field access `.{name}` is not supported (no struct-like Value variant)"
+        ))),
     }
 }
 

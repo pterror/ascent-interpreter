@@ -29,6 +29,7 @@ specialized = []
 jit = []
 jit-asm = ["jit", "specialized", "dep:dynasmrt"]
 field-access = []
+method-registry = []
 
 [package.metadata.docs.rs]
 all-features = false

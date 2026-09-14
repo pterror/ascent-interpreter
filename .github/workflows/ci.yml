@@ -28,3 +28,5 @@ jobs:
         run: cargo test --all-targets
       - name: Test field-access feature in isolation
         run: cargo test --all-targets --features field-access
+      - name: Test method-registry feature in isolation
+        run: cargo test --all-targets --features method-registry

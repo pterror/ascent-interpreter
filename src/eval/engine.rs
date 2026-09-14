@@ -140,10 +140,98 @@ pub type ValueConstructor = Box<dyn Fn(&[Value]) -> Option<Value> + Send + Sync>
 /// Destructor function for a custom type: takes a Value, returns its fields.
 pub type ValueDestructor = Box<dyn Fn(&Value) -> Option<Vec<Value>> + Send + Sync>;
 
+/// Implementation of a single method: takes the receiver and evaluated
+/// argument values, returns the result (or `None` if the call doesn't apply,
+/// e.g. wrong arity/type).
+#[cfg(feature = "method-registry")]
+pub type MethodImpl = Box<dyn Fn(&Value, &[Value]) -> Option<Value> + Send + Sync>;
+
+/// Which receivers a registered method entry applies to.
+///
+/// `Named` keys on [`Value::type_name`] — the same string used to key
+/// `Value::Custom` constructors/destructors (a builtin type name like
+/// `"i32"`/`"tuple"`, or a registered custom type's name). `Any` is a
+/// fallback tier for methods that apply to every receiver (e.g. `clone`,
+/// `eq`), checked when no `Named` entry matches.
+#[cfg(feature = "method-registry")]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MethodReceiverKind {
+    /// Matches any receiver, if no more specific `Named` entry exists.
+    Any,
+    /// Matches receivers whose `Value::type_name()` equals this string.
+    Named(String),
+}
+
+/// Registry of `(receiver-kind, method-name)` -> implementation.
+///
+/// Seeded with the three builtins (`clone`, `abs`, `eq`) at construction;
+/// hosts can add more via [`TypeRegistry::register_method`] /
+/// [`Engine::register_method`]. Shared by both the tree-walking evaluator
+/// (`eval_method_call` in `src/eval/expr.rs`) and the compiled/bytecode
+/// evaluator (`eval_cexpr`'s `MethodCall` arm in `src/eval/compiled.rs`) —
+/// one table, two dispatch shapes.
+#[cfg(feature = "method-registry")]
+pub struct MethodRegistry {
+    methods: FxHashMap<(MethodReceiverKind, String), MethodImpl>,
+}
+
+#[cfg(feature = "method-registry")]
+impl MethodRegistry {
+    fn with_builtins() -> Self {
+        let mut reg = MethodRegistry {
+            methods: FxHashMap::default(),
+        };
+        reg.register(MethodReceiverKind::Any, "clone", |recv, _args| {
+            Some(recv.clone())
+        });
+        reg.register(MethodReceiverKind::Any, "abs", |recv, _args| recv.abs());
+        reg.register(MethodReceiverKind::Any, "eq", |recv, args| {
+            if args.len() != 1 {
+                return None;
+            }
+            Some(Value::Bool(recv == &args[0]))
+        });
+        reg
+    }
+
+    /// Register a method implementation for the given receiver kind.
+    pub fn register(
+        &mut self,
+        kind: MethodReceiverKind,
+        method: &str,
+        f: impl Fn(&Value, &[Value]) -> Option<Value> + Send + Sync + 'static,
+    ) {
+        self.methods.insert((kind, method.to_string()), Box::new(f));
+    }
+
+    /// Look up a method by the receiver's type name, falling back to the
+    /// `Any` tier when no type-specific entry exists.
+    pub fn lookup(&self, type_name: &str, method: &str) -> Option<&MethodImpl> {
+        self.methods
+            .get(&(
+                MethodReceiverKind::Named(type_name.to_string()),
+                method.to_string(),
+            ))
+            .or_else(|| {
+                self.methods
+                    .get(&(MethodReceiverKind::Any, method.to_string()))
+            })
+    }
+}
+
+#[cfg(feature = "method-registry")]
+impl Default for MethodRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
 /// Registry of user-defined types and their constructors/destructors.
 pub struct TypeRegistry {
     constructors: FxHashMap<String, ValueConstructor>,
     destructors: FxHashMap<String, ValueDestructor>,
+    #[cfg(feature = "method-registry")]
+    methods: MethodRegistry,
 }
 
 impl TypeRegistry {
@@ -152,6 +240,8 @@ impl TypeRegistry {
         TypeRegistry {
             constructors: FxHashMap::default(),
             destructors: FxHashMap::default(),
+            #[cfg(feature = "method-registry")]
+            methods: MethodRegistry::with_builtins(),
         }
     }
 
@@ -163,6 +253,24 @@ impl TypeRegistry {
     /// Look up a destructor by name.
     pub fn destructor(&self, name: &str) -> Option<&ValueDestructor> {
         self.destructors.get(name)
+    }
+
+    /// Register a method implementation, usable from both the tree-walking
+    /// and compiled evaluators via this same registry.
+    #[cfg(feature = "method-registry")]
+    pub fn register_method(
+        &mut self,
+        kind: MethodReceiverKind,
+        method: &str,
+        f: impl Fn(&Value, &[Value]) -> Option<Value> + Send + Sync + 'static,
+    ) {
+        self.methods.register(kind, method, f);
+    }
+
+    /// Look up a method implementation by receiver type name.
+    #[cfg(feature = "method-registry")]
+    pub fn lookup_method(&self, type_name: &str, method: &str) -> Option<&MethodImpl> {
+        self.methods.lookup(type_name, method)
     }
 }
 
@@ -178,6 +286,17 @@ impl fmt::Debug for TypeRegistry {
             .field("types", &self.constructors.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// A `TypeRegistry` seeded only with the builtin methods (`clone`/`abs`/`eq`)
+/// and no custom types — used as the method-lookup fallback when tree-walking
+/// or compiled evaluation is invoked without an `Engine`-owned registry
+/// (e.g. direct unit tests of `eval_expr`), so the builtins keep working
+/// exactly as they did before the registry existed.
+#[cfg(feature = "method-registry")]
+pub(crate) fn default_type_registry() -> &'static TypeRegistry {
+    static DEFAULT: std::sync::LazyLock<TypeRegistry> = std::sync::LazyLock::new(TypeRegistry::new);
+    &DEFAULT
 }
 
 /// Pre-computed SCC stratification with compiled rules.
@@ -336,6 +455,15 @@ pub struct Engine {
     max_iterations: usize,
     /// Whether packed relations have been materialized since the last `run()`.
     materialized: bool,
+    /// Set by `eval_condition`/`eval_head_tuple` (both `&self`, deep inside the
+    /// recursive `process_body_recursive` join engine which has no `Result`
+    /// return path to thread through) when they hit a genuinely unsupported
+    /// expression shape. `evaluate_rule` (`&mut self`) checks and clears this
+    /// right after deriving a rule's tuples, turning it into a hard
+    /// `Err(EvalError)` that aborts `run`/`run_incremental` — the same
+    /// abort-the-whole-run convention `IterationLimitExceeded` already uses.
+    /// Keeps the first error seen; later ones in the same rule are dropped.
+    pending_error: RefCell<Option<crate::eval::error::EvalError>>,
 }
 
 /// An opaque, shareable handle to a pre-compiled JIT compiler.
@@ -387,6 +515,7 @@ impl Engine {
             stratum_stage4_cache: FxHashMap::default(),
             max_iterations: 10_000,
             materialized: true,
+            pending_error: RefCell::new(None),
         }
     }
 
@@ -543,6 +672,30 @@ impl Engine {
     /// Returns a reference to the type registry.
     pub fn type_registry(&self) -> &TypeRegistry {
         &self.type_registry
+    }
+
+    /// Register a method implementation, usable by both `x.method(...)` in
+    /// the tree-walking evaluator and in the compiled/bytecode evaluator.
+    ///
+    /// Mirrors [`Engine::register_type`]'s extensibility: this adds to the
+    /// same shared method table the three builtins (`clone`, `abs`, `eq`)
+    /// are seeded into, rather than a separate table per evaluator.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// engine.register_method(MethodReceiverKind::Named("i32".to_string()), "double", |recv, _args| {
+    ///     recv.as_i32().map(|v| Value::I32(v * 2))
+    /// });
+    /// ```
+    #[cfg(feature = "method-registry")]
+    pub fn register_method(
+        &mut self,
+        kind: MethodReceiverKind,
+        method: &str,
+        f: impl Fn(&Value, &[Value]) -> Option<Value> + Send + Sync + 'static,
+    ) {
+        self.type_registry.register_method(kind, method, f);
     }
 
     /// Downcast a custom value to a concrete type.
@@ -923,7 +1076,7 @@ impl Engine {
 
         // Initial iteration: evaluate all rules once
         for rule in rules {
-            self.evaluate_rule(rule, false);
+            self.evaluate_rule(rule, false)?;
         }
 
         // Advance all relations
@@ -946,7 +1099,7 @@ impl Engine {
             changed = false;
 
             for rule in rules {
-                self.evaluate_rule(rule, true);
+                self.evaluate_rule(rule, true)?;
             }
 
             for rel in self.relations.values_mut() {
@@ -2050,7 +2203,7 @@ impl Engine {
             }
 
             for rule in rules {
-                self.evaluate_rule(rule, true);
+                self.evaluate_rule(rule, true)?;
             }
 
             changed = false;
@@ -2074,13 +2227,25 @@ impl Engine {
     }
 
     /// Evaluate a single rule.
-    // TODO: propagate expression evaluation errors via EvalError
-    fn evaluate_rule(&mut self, rule: &CRule, use_recent: bool) {
+    ///
+    /// Propagates genuinely-unsupported-expression errors encountered while
+    /// deriving this rule's tuples (see `pending_error`/`record_pending_error`).
+    /// Checked *before* any derived tuple is inserted, so a rule that hit an
+    /// unsupported expression partway through never partially commits results.
+    fn evaluate_rule(
+        &mut self,
+        rule: &CRule,
+        use_recent: bool,
+    ) -> Result<(), crate::eval::error::EvalError> {
         if use_recent && !self.rule_has_recent_data(rule) {
-            return;
+            return Ok(());
         }
 
         let derived = self.derive_tuples(rule, use_recent);
+
+        if let Some(err) = self.pending_error.borrow_mut().take() {
+            return Err(err);
+        }
 
         // Facts from empty-body rules (base facts) get the current source tag.
         // Derived facts from rules with bodies stay anonymous.
@@ -2094,6 +2259,7 @@ impl Engine {
             // Internal derivation — relation and arity are guaranteed valid.
             let _ = self.insert_with_source(relation, tuple, source);
         }
+        Ok(())
     }
 
     /// Check if any relation referenced in the rule body has recent tuples.
@@ -2210,7 +2376,11 @@ impl Engine {
                 );
             }
             CBodyItem::Generator(generator) => {
-                if let Some(range_val) = eval_cexpr(
+                // Generator-expression evaluation errors are out of scope for the
+                // condition/head unsupported-expression fix (see `eval_condition`) —
+                // preserved as silent "no values" here, same as the historical
+                // `Option`-returning behavior.
+                if let Ok(Some(range_val)) = eval_cexpr(
                     &generator.expr,
                     binding,
                     Some(&self.type_registry),
@@ -2308,7 +2478,10 @@ impl Engine {
                         }
                     }
                     CClauseArg::Expr(expr) => {
-                        if let Some(val) =
+                        // Clause-arg expression evaluation errors are out of scope for
+                        // the condition/head unsupported-expression fix — preserved as
+                        // silent "no match" here, same as the historical behavior.
+                        if let Ok(Some(val)) =
                             eval_cexpr(expr, binding, Some(&self.type_registry), &self.var_interner)
                         {
                             scratch.push(val);
@@ -2361,7 +2534,7 @@ impl Engine {
                     std::borrow::Cow::Borrowed(v)
                 }
                 CClauseArg::Expr(expr) => {
-                    let Some(v) =
+                    let Ok(Some(v)) =
                         eval_cexpr(expr, binding, Some(&self.type_registry), &self.var_interner)
                     else {
                         return;
@@ -2633,7 +2806,9 @@ impl Engine {
                     }
                 }
                 CClauseArg::Expr(expr) => {
-                    if let Some(val) =
+                    // Out of scope for the condition/head unsupported-expression fix —
+                    // preserved as silent "no value" here, same as historical behavior.
+                    if let Ok(Some(val)) =
                         eval_cexpr(expr, binding, Some(&self.type_registry), &self.var_interner)
                     {
                         bound.push((col, val));
@@ -2674,7 +2849,8 @@ impl Engine {
                     }
                 }
                 CClauseArg::Expr(expr) => {
-                    if let Some(evaluated) = eval_cexpr(
+                    // Out of scope for the condition/head unsupported-expression fix.
+                    if let Ok(Some(evaluated)) = eval_cexpr(
                         expr,
                         bindings,
                         Some(&self.type_registry),
@@ -2922,7 +3098,11 @@ impl Engine {
                     }
                 }
                 CAggArg::Expr(expr) => {
-                    if let Some(val) =
+                    // Aggregation-argument evaluation errors are out of scope for the
+                    // condition/head unsupported-expression fix (see `eval_condition`/
+                    // `eval_head_tuple`) — preserved as silent "no value" here, same as
+                    // the historical `Option`-returning behavior.
+                    if let Ok(Some(val)) =
                         eval_cexpr(expr, binding, Some(&self.type_registry), &self.var_interner)
                     {
                         bound.push((col, val));
@@ -2963,7 +3143,8 @@ impl Engine {
                     }
                 }
                 CAggArg::Expr(expr) => {
-                    if let Some(evaluated) = eval_cexpr(
+                    // See `find_bound_agg_columns`: aggregation-arg errors stay silent here.
+                    if let Ok(Some(evaluated)) = eval_cexpr(
                         expr,
                         bindings,
                         Some(&self.type_registry),
@@ -2980,7 +3161,27 @@ impl Engine {
         true
     }
 
+    /// Record the first genuinely-unsupported-expression error seen during
+    /// the current rule's evaluation. `evaluate_rule` checks and clears this
+    /// after deriving the rule's tuples, turning it into a hard `Err` that
+    /// aborts the run — see the `pending_error` field doc.
+    fn record_pending_error(&self, err: crate::eval::error::EvalError) {
+        let mut slot = self.pending_error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
     /// Evaluate a condition in place. Returns `true` on success (bindings may be extended).
+    ///
+    /// A condition that evaluates to `Some(false)` (or to a non-bool value)
+    /// returns `false` here exactly as before — this is normal filtering,
+    /// not an error. A condition expression this evaluator has no code path
+    /// for at all (`EvalError::UnsupportedExpression`) also returns `false`
+    /// (so a partially-evaluated rule doesn't wrongly commit to a match) but
+    /// additionally records the error via `record_pending_error`, so the
+    /// enclosing `evaluate_rule` aborts the whole run instead of silently
+    /// treating "couldn't evaluate" the same as "evaluated to false".
     fn eval_condition(
         &self,
         cond: &CCondition,
@@ -2988,31 +3189,41 @@ impl Engine {
         undo: &mut UndoLog,
     ) -> bool {
         match cond {
-            CCondition::If(expr) => eval_cexpr(
-                expr,
-                bindings,
-                Some(&self.type_registry),
-                &self.var_interner,
-            )
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-            CCondition::IfLet { pattern, expr } | CCondition::Let { pattern, expr } => {
-                if let Some(value) = eval_cexpr(
+            CCondition::If(expr) => {
+                match eval_cexpr(
                     expr,
                     bindings,
                     Some(&self.type_registry),
                     &self.var_interner,
                 ) {
-                    match_pattern(
+                    Ok(Some(v)) => v.as_bool().unwrap_or(false),
+                    Ok(None) => false,
+                    Err(e) => {
+                        self.record_pending_error(e);
+                        false
+                    }
+                }
+            }
+            CCondition::IfLet { pattern, expr } | CCondition::Let { pattern, expr } => {
+                match eval_cexpr(
+                    expr,
+                    bindings,
+                    Some(&self.type_registry),
+                    &self.var_interner,
+                ) {
+                    Ok(Some(value)) => match_pattern(
                         pattern,
                         &value,
                         bindings,
                         Some(&self.type_registry),
                         &self.var_interner,
                         undo,
-                    )
-                } else {
-                    false
+                    ),
+                    Ok(None) => false,
+                    Err(e) => {
+                        self.record_pending_error(e);
+                        false
+                    }
                 }
             }
         }
@@ -3023,12 +3234,24 @@ impl Engine {
     /// Coerces numeric values to match the declared column types, so that
     /// unsuffixed integer literals (which default to i32) work correctly
     /// in relations declared with other integer types (e.g. u32).
+    ///
+    /// Returns `None` both when a head-arg expression legitimately produces
+    /// no value and when it's genuinely unsupported — in the latter case the
+    /// error is also recorded via `record_pending_error` (see `eval_condition`).
     fn eval_head_tuple(&self, head: &CHeadClause, bindings: &Bindings) -> Option<Tuple> {
         let mut tuple = Vec::with_capacity(head.args.len());
         let declared = self.column_types.get(head.relation.as_str());
 
         for (col_idx, arg) in head.args.iter().enumerate() {
-            let value = eval_cexpr(arg, bindings, Some(&self.type_registry), &self.var_interner)?;
+            let value =
+                match eval_cexpr(arg, bindings, Some(&self.type_registry), &self.var_interner) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        self.record_pending_error(e);
+                        return None;
+                    }
+                };
             let value = if let Some(ty_name) = declared
                 .and_then(|cols| cols.get(col_idx))
                 .and_then(|t| t.as_deref())
@@ -3375,6 +3598,65 @@ mod tests {
         assert!(!matched.contains(&[Value::tuple(vec![Value::I32(3), Value::I32(4)])]));
     }
 
+    /// Regression test for the discarded-arg-vals bug: the compiled/bytecode
+    /// evaluator's `MethodCall` arm used to evaluate method-call arguments
+    /// and then throw them away (`let _arg_vals = ...`), and didn't handle
+    /// `eq` at all — so `x.eq(y)` in a rule body silently filtered every
+    /// tuple regardless of `y`. With `method-registry`, `eq` is looked up in
+    /// the shared registry and actually uses its argument.
+    #[cfg(feature = "method-registry")]
+    #[test]
+    fn test_eq_method_call_compiled_path_uses_argument() {
+        let mut engine = run_program(
+            r#"
+            relation nums(i32, i32);
+            relation matched(i32, i32);
+            nums(1, 1);
+            nums(2, 3);
+            matched(x, y) <-- nums(x, y), if x.eq(y);
+        "#,
+        );
+        let matched = engine.relation("matched").unwrap();
+        assert!(matched.contains(&[Value::I32(1), Value::I32(1)]));
+        assert!(!matched.contains(&[Value::I32(2), Value::I32(3)]));
+    }
+
+    /// Registers a new (non-builtin) method through `Engine::register_method`
+    /// and calls it via the compiled/bytecode path (an ascent program run
+    /// through `Engine::run`) — proving the same registry that the
+    /// tree-walking evaluator uses (see `expr.rs`'s
+    /// `test_custom_registered_method_tree_walking`) is also reachable from
+    /// the compiled evaluator, i.e. one registry really does serve both
+    /// dispatch shapes.
+    #[cfg(feature = "method-registry")]
+    #[test]
+    fn test_custom_method_registry_compiled_path() {
+        use crate::eval::engine::MethodReceiverKind;
+
+        let ast: AscentProgram = syn::parse_str(
+            r#"
+            relation nums(i32);
+            relation doubled(i32);
+            nums(5);
+            nums(7);
+            doubled(x.double()) <-- nums(x);
+        "#,
+        )
+        .unwrap();
+        let program = Program::from_ast(ast).expect("lowering should succeed");
+        let mut engine = Engine::new(program);
+        engine.register_method(
+            MethodReceiverKind::Named("i32".to_string()),
+            "double",
+            |recv, _args| recv.as_i32().map(|v| Value::I32(v * 2)),
+        );
+        engine.run().unwrap();
+
+        let doubled = engine.relation("doubled").unwrap();
+        assert!(doubled.contains(&[Value::I32(10)]));
+        assert!(doubled.contains(&[Value::I32(14)]));
+    }
+
     #[test]
     fn test_unsuffixed_literal_coercion() {
         // Unsuffixed literals default to i32 in the evaluator, but should be
@@ -3397,6 +3679,63 @@ mod tests {
 
         let path = engine.relation("path").unwrap();
         assert!(path.contains(&[Value::U32(0), Value::U32(1)]));
+    }
+
+    /// A condition that genuinely evaluates to `false` must still just
+    /// filter the tuple — no error, no run failure. Regression guard for the
+    /// `EvalError::UnsupportedExpression` wiring: "false" and "unsupported"
+    /// must not collapse back into the same outcome.
+    #[test]
+    fn test_condition_false_still_filters_normally() {
+        let ast: AscentProgram = syn::parse_str(
+            r#"
+            relation nums(i32);
+            relation big(i32);
+            nums(1);
+            nums(100);
+            big(x) <-- nums(x), if x > 10;
+        "#,
+        )
+        .unwrap();
+        let program = Program::from_ast(ast).expect("lowering should succeed");
+        let mut engine = Engine::new(program);
+        engine
+            .run()
+            .expect("a genuinely-false condition must not error");
+
+        let big = engine.relation("big").unwrap();
+        assert!(big.contains(&[Value::I32(100)]));
+        assert!(!big.contains(&[Value::I32(1)]));
+    }
+
+    /// A condition using a genuinely unsupported expression shape — here, a
+    /// method name no evaluator (registry or hardcoded match) recognizes —
+    /// must surface as `EvalError::UnsupportedExpression` from `run()`,
+    /// aborting the whole run, instead of silently filtering every tuple as
+    /// if the condition had evaluated to `false`. Not feature-gated: the
+    /// hardcoded fallback (no `method-registry`) and the registry-miss path
+    /// (with `method-registry`) both reach the same "unsupported" outcome.
+    #[test]
+    fn test_unsupported_expression_in_condition_aborts_run() {
+        let ast: AscentProgram = syn::parse_str(
+            r#"
+            relation nums(i32);
+            relation big(i32);
+            nums(1);
+            big(x) <-- nums(x), if x.definitely_not_a_real_method();
+        "#,
+        )
+        .unwrap();
+        let program = Program::from_ast(ast).expect("lowering should succeed");
+        let mut engine = Engine::new(program);
+        let result = engine.run();
+        assert!(
+            matches!(
+                result,
+                Err(crate::eval::error::EvalError::UnsupportedExpression(_))
+            ),
+            "expected UnsupportedExpression, got {result:?}"
+        );
     }
 
     #[test]

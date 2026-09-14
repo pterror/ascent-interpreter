@@ -54,6 +54,8 @@ pub mod value;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub use engine::SharedJitCompiler;
 pub use engine::{Engine, TypeRegistry, ValueDestructor};
+#[cfg(feature = "method-registry")]
+pub use engine::{MethodImpl, MethodReceiverKind, MethodRegistry};
 pub use error::EvalError;
 #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
 pub use jit::JitEngagementStats;
