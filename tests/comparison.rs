@@ -1123,3 +1123,119 @@ fn compare_lattice_recursive_max() {
         "max_reach"
     );
 }
+
+// ─── Field Access (`field-access` feature) ─────────────────────────
+
+/// Tuple-index access (`t.0`) in a rule head, compared against the real
+/// `ascent!` macro. Plain Rust tuples support `.0`/`.1` directly, so this
+/// compiles unchanged under both engines.
+#[cfg(feature = "field-access")]
+#[test]
+fn compare_field_access_tuple_index() {
+    let engine = run("
+        relation pairs(i32, (i32, i32));
+        relation firsts(i32, i32);
+        pairs(1, (10, 20));
+        pairs(2, (30, 40));
+        firsts(x, t.0) <-- pairs(x, t);
+    ");
+
+    ascent! {
+        relation pairs(i32, (i32, i32));
+        relation firsts(i32, i32);
+        pairs(1, (10, 20));
+        pairs(2, (30, 40));
+        firsts(x, t.0) <-- pairs(x, t);
+    }
+    let mut prog = AscentProgram::default();
+    prog.run();
+
+    assert_eq!(interp2(&engine, "firsts"), set2(prog.firsts));
+}
+
+/// Indexing (`a[0]`) in a rule head, compared against the real `ascent!`
+/// macro. Plain Rust tuples do *not* implement `Index`, so this uses a
+/// fixed-size array column (which does) to keep both sides real,
+/// compiling Rust.
+#[cfg(feature = "field-access")]
+#[test]
+fn compare_index_access() {
+    let engine = run("
+        relation arrs([i32; 3]);
+        relation elems(i32, i32);
+        arrs([10, 20, 30]);
+        arrs([40, 50, 60]);
+        elems(a[0], a[2]) <-- arrs(a);
+    ");
+
+    ascent! {
+        relation arrs([i32; 3]);
+        relation elems(i32, i32);
+        arrs([10, 20, 30]);
+        arrs([40, 50, 60]);
+        elems(a[0], a[2]) <-- arrs(a);
+    }
+    let mut prog = AscentProgram::default();
+    prog.run();
+
+    assert_eq!(interp2(&engine, "elems"), set2(prog.elems));
+}
+
+// ─── Method Calls (`method-registry` feature) ──────────────────────
+
+/// `x.eq(&y)` in a rule body, run through the compiled evaluator path
+/// (`Engine::run`, which always compiles rules — see `compile_rule` in
+/// `src/eval/engine.rs`). Before `method-registry`, the compiled path's
+/// `MethodCall` arm evaluated method-call arguments and then discarded
+/// them, and didn't handle `eq` at all, so `x.eq(&y)` silently matched
+/// every tuple regardless of `y`. This differential case pins that
+/// behavior against the real `ascent!` macro, where `i32::eq` takes a
+/// real effect on the result.
+#[cfg(feature = "method-registry")]
+#[test]
+fn compare_method_call_eq() {
+    let engine = run("
+        relation nums(i32, i32);
+        relation matched(i32, i32);
+        nums(1, 1);
+        nums(2, 3);
+        matched(x, y) <-- nums(x, y), if x.eq(&y);
+    ");
+
+    ascent! {
+        relation nums(i32, i32);
+        relation matched(i32, i32);
+        nums(1, 1);
+        nums(2, 3);
+        matched(x, y) <-- nums(x, y), if x.eq(&y);
+    }
+    let mut prog = AscentProgram::default();
+    prog.run();
+
+    assert_eq!(interp2(&engine, "matched"), set2(prog.matched));
+}
+
+/// `.abs()`/`.clone()` in a rule head, compared against the real `ascent!`
+/// macro. These already worked without `method-registry` via the
+/// hardcoded fallback; this pins that the registry-backed path agrees.
+#[cfg(feature = "method-registry")]
+#[test]
+fn compare_method_call_abs_clone() {
+    let engine = run("
+        relation vals(i32);
+        relation abs_vals(i32, i32);
+        vals(-3); vals(4); vals(-7);
+        abs_vals(x.clone(), x.abs()) <-- vals(x);
+    ");
+
+    ascent! {
+        relation vals(i32);
+        relation abs_vals(i32, i32);
+        vals(-3); vals(4); vals(-7);
+        abs_vals(x.clone(), x.abs()) <-- vals(x);
+    }
+    let mut prog = AscentProgram::default();
+    prog.run();
+
+    assert_eq!(interp2(&engine, "abs_vals"), set2(prog.abs_vals));
+}
