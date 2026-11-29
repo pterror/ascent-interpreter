@@ -162,9 +162,9 @@ ancestor(x, y), sibling(x, z) <-- parent(x, p), parent(z, p), parent(p, y);
 
 ## Lattice Relations
 
-A `lattice` relation applies **join semantics** on its last column instead of set-union. When a duplicate key arrives, the value is merged (maximised for regular types, minimised for `Dual`).
+A `lattice` relation applies **join semantics** on its last column instead of set-union. When a duplicate key arrives, the value is merged (maximized for regular types, minimized for `Dual`).
 
-Use `Dual<T>` for minimisation — useful for shortest paths:
+Use `Dual<T>` for minimization — useful for shortest paths:
 
 ```
 relation edge(i32, i32, u32);   // from, to, weight
